@@ -10,7 +10,28 @@
 
 namespace {
 
-constexpr size_t kMaxProxyBypassCustomRules = 64;
+constexpr size_t kDefaultProxyBypassCustomRules = 64;
+constexpr size_t kHardMaxProxyBypassCustomRules = 1024;
+constexpr char kProxyBypassLimitEnv[] = "SUBCONVERTER_MAX_PROXY_BYPASS_RULES";
+
+size_t proxyBypassCustomRuleLimit() {
+  // The deployment setting is fixed for the life of the process.
+  static const size_t limit = [] {
+    const std::string value = getEnv(kProxyBypassLimitEnv);
+    if (value.empty())
+      return kDefaultProxyBypassCustomRules;
+    size_t parsed = 0;
+    const char *end = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, parsed);
+    if (result.ec != std::errc{} || result.ptr != end || parsed == 0 ||
+        parsed > kHardMaxProxyBypassCustomRules)
+      throw std::invalid_argument(std::string(kProxyBypassLimitEnv) +
+                                  " must be an integer between 1 and " +
+                                  std::to_string(kHardMaxProxyBypassCustomRules));
+    return parsed;
+  }();
+  return limit;
+}
 
 bool hasControlCharacter(const std::string &value) {
   for (unsigned char character : value) {
@@ -275,12 +296,20 @@ void sortUnique(std::vector<std::string> &values) {
 
 ProxyBypassPolicy ProxyBypassPolicy::parse(const std::string &source) {
   ProxyBypassPolicy policy;
+  const size_t custom_rule_limit = proxyBypassCustomRuleLimit();
+  auto exceedsCustomRuleLimit = [&, custom_rule_count = size_t{0}]() mutable {
+    if (++custom_rule_count <= custom_rule_limit)
+      return false;
+    policy.valid = false;
+    policy.error = "proxy_bypass exceeds " + std::to_string(custom_rule_limit) +
+                   " custom rules";
+    return true;
+  };
   const std::string value = trimWhitespace(source, true, true);
   if (value.empty())
     return policy;
 
   size_t start = 0;
-  size_t custom_rule_count = 0;
   while (start <= value.size()) {
     const size_t comma = value.find(',', start);
     const std::string token = trimWhitespace(
@@ -306,11 +335,8 @@ ProxyBypassPolicy ProxyBypassPolicy::parse(const std::string &source) {
     } else if (keyword == "CGNAT") {
       policy.cgnat = true;
     } else if (startsWith(keyword, "CIDR:")) {
-      if (++custom_rule_count > kMaxProxyBypassCustomRules) {
-        policy.valid = false;
-        policy.error = "proxy_bypass exceeds 64 custom rules";
+      if (exceedsCustomRuleLimit())
         return policy;
-      }
       const std::string raw_cidr =
           trimWhitespace(token.substr(5), true, true);
       try {
@@ -323,11 +349,8 @@ ProxyBypassPolicy ProxyBypassPolicy::parse(const std::string &source) {
         return policy;
       }
     } else if (startsWith(keyword, "DOMAIN:")) {
-      if (++custom_rule_count > kMaxProxyBypassCustomRules) {
-        policy.valid = false;
-        policy.error = "proxy_bypass exceeds 64 custom rules";
+      if (exceedsCustomRuleLimit())
         return policy;
-      }
       const std::string domain = normalizeBypassDomain(token.substr(7));
       if (!validBypassDomain(domain)) {
         policy.valid = false;
