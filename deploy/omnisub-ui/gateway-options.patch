@@ -1,0 +1,200 @@
+--- a/app.py
++++ b/app.py
+@@ -10,7 +10,7 @@
+ import ssl
+ from collections import Counter
+ from pathlib import Path
+-from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit
++from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit
+ 
+ import yaml
+ from cryptography.fernet import Fernet, InvalidToken
+@@ -29,7 +29,25 @@
+ }
+ targets = yaml_targets | ini_sections.keys() | uri_targets.keys() | {"singbox", "ssd", "sssub"}
+ surge_versions = ("2", "3", "4", "5", "6")
+-boolean_options = {"sort", "append_type"}
++boolean_options = {"sort", "append_type", "emoji", "add_emoji", "remove_emoji",
++                   "tfo", "udp", "scv", "tls13"}
++text_options = {"include", "exclude", "filename", "rename"}
++# UI and request validation share this capability map; unsupported controls are hidden.
++node_options = {"sort", "append_type", "emoji", "add_emoji", "remove_emoji", "include", "exclude", "filename", "rename"}
++option_targets = {
++    **{key: sorted(targets) for key in node_options},
++    "udp": ["clash", "clashr", "stash", "surge", "loon", "surfboard", "quanx", "singbox"],
++    "tfo": ["clash", "clashr", "surge", "loon", "surfboard", "quanx", "singbox", "mellow"],
++    "scv": ["clash", "clashr", "stash", "surge", "loon", "surfboard", "quan", "quanx", "singbox", "v2rayn", "v2rayng", "mellow"],
++    "tls13": ["surge", "surfboard", "quanx"],
++}
++template_targets = sorted(yaml_targets | ini_sections.keys() | {"singbox"})
++templates = [
++    {"id": "default", "label": "本站默认规则", "targets": template_targets},
++    {"id": "direct", "label": "全部直连", "targets": template_targets},
++    {"id": "lan", "label": "局域网直连，其余代理", "targets": template_targets},
++]
++template_paths = {"default": "base/public.ini", "direct": "base/public-direct.ini", "lan": "base/public-lan.ini"}
+ schemes = {"ss", "ssr", "vmess", "vless", "trojan", "hy2", "hysteria2", "tuic", "hysteria", "anytls"}
+ LIMIT = 512_000
+ blocked = set(os.environ.get("DENY_IPS", "").split(","))
+@@ -80,21 +98,47 @@
+ 
+ 
+ def recipe(obj):
+-    check(isinstance(obj, dict) and set(obj) <= {"target", "sources", "list", "ver", "options"}, "含有不支持的选项。")
++    check(isinstance(obj, dict) and set(obj) <= {"target", "sources", "list", "ver", "options", "template"}, "含有不支持的选项。")
+     t, src = obj.get("target"), obj.get("sources")
+     check(isinstance(t, str) and t in targets and isinstance(src, str) and 0 < len(src.encode()) <= 4200,
+           "请选择格式，来源合计最多 4.2 KB。")
+     check(type(obj.get("list", False)) is bool and (not obj.get("list") or t in yaml_targets), "仅 YAML 支持节点列表。")
+     check("ver" not in obj or (t == "surge" and str(obj["ver"]) in surge_versions), "Surge 支持版本 2 至 6。")
+     opts = obj.get("options", {})
+-    check(isinstance(opts, dict) and set(opts) <= boolean_options and all(type(v) is bool for v in opts.values()),
+-          "含有不支持的可选参数或参数值。")
++    check(isinstance(opts, dict) and set(opts) <= boolean_options | text_options,
++          "含有不支持的可选参数。")
++    for key, value in opts.items():
++        check(t in option_targets[key], "所选客户端不支持该可选参数。")
++        if key in boolean_options:
++            check(type(value) is bool, "开关必须为布尔值。")
++        else:
++            check(isinstance(value, str) and len(value) <= (100 if key == "filename" else 120)
++                  and not any(ord(c) < 32 or ord(c) == 127 for c in value),
++                  "文本参数过长或含有控制字符。")
++            if key == "rename":
++                pieces = value.split("@")
++                check(len(pieces) == 2 and all(0 < len(piece) <= 40 and piece.strip()
++                      and all(c.isalnum() or c in " _-." for c in piece) for piece in pieces),
++                      "重命名请使用 原文@新文，两段各最多 40 字，仅支持文字、数字、空格、下划线、短横和点号。")
++            if key == "filename":
++                check(re.fullmatch(r"[\w .()-]{1,100}", value) is not None
++                      and bool(value.strip()) and value.strip() not in {".", ".."}, "文件名含有不支持的字符。")
++    check(not ("emoji" in opts and ({"add_emoji", "remove_emoji"} & opts.keys())),
++          "Emoji 总开关不能与添加、移除选项同时使用。")
++    template = obj.get("template", "default")
++    check(isinstance(template, str) and template in template_paths and (template == "default" or (t in template_targets and not obj.get("list"))),
++          "所选模板不适用于当前客户端或节点列表。")
+     return {"target": t, "sources": src.strip(), "list": obj.get("list", False),
+             **({"ver": str(obj.get("ver", "6"))} if t == "surge" else {}),
+-            **({"options": opts} if opts else {})}
++            **({"options": opts} if opts else {}),
++            **({"template": template} if template != "default" else {})}
+ 
+ 
+-def inspect_sources(src):
++def inspect_sources(src, options=None):
++    options = options or {}
++    def selected(name):
++        name = str(name).casefold()
++        return (not options.get("include") or options["include"].casefold() in name) and (not options.get("exclude") or options["exclude"].casefold() not in name)
+     parts, count, pins, auth = [], 0, False, []
+     volume = 0
+     def add(text, root=False):
+@@ -112,7 +156,9 @@
+             check(not any(isinstance(t,(yaml.tokens.AnchorToken,yaml.tokens.AliasToken)) for t in yaml.scan(text)), "暂不接受带 YAML 锚点的来源。")
+             doc=yaml.safe_load(text)
+             check(isinstance(doc,dict) and not doc.get("proxy-providers") and isinstance(doc.get("proxies"),list), "请提供节点链接或带 proxies 的 YAML，嵌套订阅请直接填写原地址。")
+-            rows=doc["proxies"]
++            check(all(isinstance(n, dict) and isinstance(n.get("name"), str) for n in doc["proxies"]), "YAML 节点缺少名称。")
++            rows=[n for n in doc["proxies"] if selected(n["name"])]
++            if not rows: return
+             for n in rows:
+                 check(isinstance(n,dict) and isinstance(n.get("name"),str) and n.get("server") and n.get("port"),"YAML 节点缺少名称、地址或端口。")
+                 pins |= any(str(k).lower() in ("fingerprint","server-cert-fingerprint","pinsha256","certificate-public-key-sha256") and n[k] for k in n)
+@@ -130,6 +176,18 @@
+             if p.scheme=="https" and root:
+                 add(remote(line)); continue
+             check(p.scheme in schemes and len(line)<=16384,"存在不支持的来源或嵌套网址。")
++            name = unquote(p.fragment)
++            if p.scheme == "vmess":
++                try: name = json.loads(b64(p.netloc + p.path)).get("ps", name)
++                except (ValueError, UnicodeError): pass
++            if p.scheme == "ssr":
++                try:
++                    decoded = b64(p.netloc + p.path).decode()
++                    query = decoded.partition("/?")[2]
++                    remarks = dict(parse_qsl(query)).get("remarks")
++                    if remarks: name = b64(remarks).decode()
++                except (ValueError, UnicodeError): pass
++            if not selected(name): continue
+             pins |= any(k.lower() in ("pinsha256","fingerprint","server-cert-fingerprint") for k,_ in parse_qsl(p.query))
+             if p.scheme in ("hy2","hysteria2"):
+                 secret=unquote(p.netloc.rpartition("@")[0])
+@@ -272,11 +330,19 @@
+ 
+ 
+ def build(d):
+-    parts, total, auth = inspect_sources(d["sources"])
++    parts, total, auth = inspect_sources(d["sources"], d.get("options"))
+     t = d["target"]
+-    params = {"target": t, "url": "|".join(parts), "config": "base/public.ini",
+-              "expand": "true", "insert": "false", "emoji": "false", "upload": "false",
+-              **{k: str(v).lower() for k, v in d.get("options", {}).items()}}
++    params = {"target": t, "url": "|".join(parts), "config": template_paths[d.get("template", "default")],
++              "expand": "true", "insert": "false", "upload": "false",
++              **{k: str(v).lower() for k, v in d.get("options", {}).items() if k in boolean_options}}
++    if d.get("options", {}).get("emoji") is False:
++        params.pop("emoji", None)
++        params.update(add_emoji="false", remove_emoji="false")
++    if t == "singbox" and d.get("template") == "lan":
++        params["config"] = "base/public-lan-singbox.ini"
++    if d.get("options", {}).get("rename"):
++        old, new = d["options"]["rename"].split("@")
++        params["rename"] = re.escape(old) + "@" + new
+     if d["list"]:
+         params["list"] = "true"
+     if t == "surge":
+@@ -284,6 +350,33 @@
+     raw = request_engine(params)
+     if t in {"clash", "clashr"} and not d["list"] and any(part.startswith("data:") for part in parts):
+         raw = inline_clash_subscriptions(raw, params, parts)
++    # The engine has different option overlay paths for URI and synthetic YAML inputs.
++    # Materialized Mihomo nodes are local output, so apply only explicitly requested
++    # UDP/TFO fields after provider expansion and preserve all defaults otherwise.
++    requested = {key: d.get("options", {})[key] for key in ("udp", "tfo")
++                 if key in d.get("options", {})}
++    if t in {"clash", "clashr"} and requested:
++        document = yaml.safe_load(raw)
++        check(isinstance(document, dict) and isinstance(document.get("proxies"), list),
++              "无法为当前 Mihomo 输出应用 UDP/TFO 设置。")
++        check(not document.get("proxy-providers"),
++              "UDP/TFO 需要内联节点，当前来源无法安全展开。")
++        for node in document["proxies"]:
++            check(isinstance(node, dict), "Mihomo 节点格式无效。")
++            tcp_types = {"ss", "ssr", "vmess", "vless", "trojan", "http", "socks5"}
++            datagram_types = {"hysteria", "hysteria2", "tuic"}
++            for key, value in requested.items():
++                if node.get(key) is value:
++                    continue
++                if node.get("type") in tcp_types:
++                    node[key] = value
++                elif node.get("type") in datagram_types and ((key == "udp" and value) or (key == "tfo" and not value)):
++                    # Datagram transports already require UDP and cannot use TCP Fast Open.
++                    continue
++                else:
++                    raise InputError("当前节点协议无法表达所选 UDP/TFO 设置，请恢复后端默认或更换节点。")
++        raw = yaml.safe_dump(document, allow_unicode=True, sort_keys=False).encode()
++        check(len(raw) <= 3_000_000, "转换结果过大。")
+     if t == "surge":
+         raw = b"\n".join(line for line in raw.split(b"\n") if not line.startswith(b"#!MANAGED-CONFIG"))
+     written, actual_auth = count_output(t, raw)
+@@ -338,7 +431,9 @@
+             return jsonify(error="无法确认本站后端版本。"), 503
+         return jsonify(backend="OmniSub", version=version[1].decode(),
+                        targets=sorted((targets - {"surge"}) | {"surge&ver=" + v for v in surge_versions}),
+-                       options=sorted(boolean_options | {"list"}))
++                       options=sorted(boolean_options | text_options | {"list"}),
++                       option_targets={**option_targets, "list": sorted(yaml_targets)},
++                       templates=templates)
+     finally:c.close()
+ 
+ 
+@@ -372,4 +467,8 @@
+     t = d["target"]
+     ext = ("yaml" if t in yaml_targets else "json" if t in {"sssub", "singbox"}
+            else "conf" if t in ini_sections else "txt")
+-    return Response(raw,content_type="text/plain; charset=utf-8",headers={"Content-Disposition":f'attachment; filename="omnisub-{d["target"]}.{ext}"'})
++    filename = d.get("options", {}).get("filename", "omnisub-"+d["target"]).strip()
++    if not filename.lower().endswith("."+ext): filename += "."+ext
++    disposition = (f'attachment; filename*=UTF-8\'\'{quote(filename, safe="")}' if "filename" in d.get("options", {})
++                   else f'attachment; filename="omnisub-{d["target"]}.{ext}"')
++    return Response(raw,content_type="text/plain; charset=utf-8",headers={"Content-Disposition": disposition})

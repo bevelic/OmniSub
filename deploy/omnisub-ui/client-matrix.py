@@ -84,7 +84,9 @@ def capabilities():
  d=json.loads(raw);assert str(d.get('backend','')).lower()=='omnisub'
  assert isinstance(d.get('version'),str) and d['version']
  assert set(d['targets']) == {t if v is None else f'{t}&ver={v}' for t,v in CHOICES}
- assert set(d['options']) == {'list','sort','append_type'}
+ assert set(d['options']) == set(d['option_targets'])
+ assert {'list','sort','append_type','emoji','add_emoji','remove_emoji','tfo','udp','scv','include','exclude','filename'} <= set(d['options'])
+ assert {item['id'] for item in d['templates']} == {'default','direct','lan'}
 
 def diagnose():
  status,mime,raw=request('/api/links',recipe(action='diagnose'));assert status==200 and mime=='application/json'

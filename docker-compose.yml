@@ -23,6 +23,8 @@ services:
       # confirmed, explicitly select public or strict.
       # SUBCONVERTER_SECURITY_PROFILE: public
       # SUBCONVERTER_ALLOW_PUBLIC_UPLOAD: "false"
+      # 出站代理的自定义直连条目数（DOMAIN/CIDR）；默认 64，可设 1 至 1024。
+      # SUBCONVERTER_MAX_PROXY_BYPASS_RULES: "128"
       # 三种模式共用同一执行路径。force_max 在硬件探测完整时应用静态启动预算；旧指纹只作为已弃用的可选硬件 pin。所有模式保留有限请求截止时间。
       # All modes share one execution path. force_max applies a static startup
       # budget when hardware detection is complete; the legacy fingerprint is
