@@ -86,7 +86,7 @@ def _validate(profile):
     names = []
     for g in groups:
         require(isinstance(g, dict))
-        routed=g.get('site-routes') == 'us-cn2-dia'
+        routed=g.get('site-routes') == 'us-egress'
         require(g.get('type') in ('select', 'url-test') or routed and g.get('type')=='fallback')
         allowed = {'name', 'type', 'proxies', 'use'} | ({'url', 'interval', 'tolerance', 'lazy'} if g['type'] in ('url-test','fallback') else set()) | ({'site-routes'} if routed else set())
         if routed:
@@ -210,22 +210,29 @@ def summarize(profile):
 
 
 def has_site_routes(profile):
-    return profile.get('format',1)==1 and any(group.get('site-routes')=='us-cn2-dia' for group in profile.get('config',{}).get('proxy-groups',[]))
+    return profile.get('format',1)==1 and any(group.get('site-routes')=='us-egress' for group in profile.get('config',{}).get('proxy-groups',[]))
 
 
 def us_route_role(label):
-    """Conservative source-label evidence, never a connectivity or carrier claim."""
-    if re.search(r'→|->|=>|转|轉|中继|中繼|入口|出口|落地|(?i:\bvia\b|\brelay\b)',label):
-        return None
-    if parse_name(label,{'mode':'smart','version':'smart-v2'})['region'] != 'US':
-        return None
+    """Conservative original-label evidence; does not prove the physical exit IP."""
     tags=list(re.finditer(r'(?i)(?<![A-Za-z0-9])(?:CN2|DIA)(?![A-Za-z0-9])',label))
     roles={match[0].upper() for match in tags}
-    if len(roles)!=1:return None
+    if len(roles)>1:return None
     for match in tags:
         if re.search(r'(?i)(?:不支持|不是|非|无|無|not|no|non|without)[ _-]*$',label[:match.start()]) or re.match(r'(?i)[ _-]*(?:不可用|不支持|失效|unavailable|unsupported|disabled|fake)',label[match.end():]):
             return None
-    return next(iter(roles))
+    # Only this explicit direction is accepted. Replace it with US solely for
+    # detecting additional/conflicting countries, never to rewrite an exported name.
+    forward=r'(?i)(?<![A-Za-z])(?:香港|Hong[ -]?Kong|HK)(?![A-Za-z])\s*(?:入口)?\s*(?:→|->|转|轉|\bto\b)\s*(?:美国|美國|美(?![国國A-Za-z])|United States(?![A-Za-z])|USA?(?![A-Za-z]))\s*(?:出口|落地)?'
+    matches=list(re.finditer(forward,label))
+    if len(matches)>1:return None
+    remaining=re.sub(forward,' US ',label)
+    if re.search(r'→|->|=>|转|轉|返|回|经|經|到|至|中继|中繼|入口|(?i:\bvia\b|\brelay\b|\bto\b)',remaining):
+        return None
+    if parse_name(remaining,{'mode':'smart','version':'smart-v2'})['region'] != 'US':
+        return None
+    if matches:return 'HK-US'
+    return 'CN2' if roles=={'CN2'} else 'AIRPORT-US'
 
 
 def render(profile, raw, *, original_names=None):
@@ -270,8 +277,8 @@ def render(profile, raw, *, original_names=None):
     for g in cfg['proxy-groups']:
         g['name'] = mapping[g['name']]
         refs = [mapping.get(x, x) for x in g.get('proxies', [])]
-        if g.pop('site-routes',None) == 'us-cn2-dia':
-            refs=[label for role in ('CN2','DIA') for label in node_names if route_roles[label]==role] or ['REJECT']
+        if g.pop('site-routes',None) == 'us-egress':
+            refs=[label for role in ('CN2','HK-US','AIRPORT-US') for label in node_names if route_roles[label]==role] or ['REJECT']
         elif g.pop('use', None):
             refs.extend(node_names)
         require(bool(refs), '策略组没有可用成员。')

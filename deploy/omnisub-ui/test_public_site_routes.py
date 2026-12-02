@@ -13,7 +13,7 @@ import site_profiles as profiles
 
 def profile():
     return dict(format=1,title='Synthetic public routes',targets=['clash','stash'],config={
-        'mode':'rule','proxy-groups':[dict(name='US route',type='fallback',**{'site-routes':'us-cn2-dia'},proxies=['REJECT'],url='https://example.com/check',interval=300,lazy=False)],
+        'mode':'rule','proxy-groups':[dict(name='US route',type='fallback',**{'site-routes':'us-egress'},proxies=['REJECT'],url='https://example.com/check',interval=300,lazy=False)],
         'rules':['DOMAIN-SUFFIX,service.invalid,US route','GEOIP,CN,DIRECT','MATCH,US route']})
 
 
@@ -27,14 +27,14 @@ class PublicRoutesTest(unittest.TestCase):
         for target in ('clash','stash'):
             p=profile();p['targets']=[target]
             result=yaml.safe_load(profiles.render(p,raw(names)))
-            self.assertEqual(result['proxy-groups'][0]['proxies'],['US CN2 02','US DIA 01'])
+            self.assertEqual(result['proxy-groups'][0]['proxies'],['US CN2 02','香港转美 CN2','US DIA 01','US Netflix 06','US MEDIATOR'])
             self.assertNotIn('site-routes',result['proxy-groups'][0])
             self.assertEqual(result['proxy-groups'][0]['type'],'fallback')
             self.assertEqual(len(result['proxies']),len(names))
             self.assertEqual(result['rules'],p['config']['rules'])
 
     def test_empty_candidates_fail_closed(self):
-        result=yaml.safe_load(profiles.render(profile(),raw(['JP CN2','US regular','US CN2 DIA'])))
+        result=yaml.safe_load(profiles.render(profile(),raw(['JP CN2','Unknown regular','US CN2 DIA'])))
         self.assertEqual(result['proxy-groups'][0]['proxies'],['REJECT'])
         self.assertEqual(len(result['proxies']),3)
 
@@ -82,3 +82,17 @@ class PublicRoutesTest(unittest.TestCase):
             self.assertEqual(yaml.safe_load(refreshed)['proxy-groups'],result['proxy-groups'])
             self.assertNotIn('excluded',output.decode())
             self.assertNotIn('US DIA 01',output.decode())
+
+
+    def test_final_three_tiers_and_strict_direction(self):
+        names=['US DIA 09','LAX 08','美国 07','HK→US 06','HK->US 05','香港转美 04','香港转美国 03','US CN2 02','美国 CN2 01','US->HK 11','美国转日本 12','香港转日本 13','HK->US->JP 14','香港 US 15','US HK 16','未知机场 17','HK→US CN2 DIA 18','US CN2 via HK','JP DIA','DIA only']
+        expected=['US CN2 02','美国 CN2 01','HK→US 06','HK->US 05','香港转美 04','香港转美国 03','US DIA 09','LAX 08','美国 07']
+        for target in ('clash','stash'):
+            p=profile();p['targets']=[target]
+            output=yaml.safe_load(profiles.render(p,raw(names)))
+            self.assertEqual(output['proxy-groups'][0]['proxies'],expected)
+
+    def test_renamed_hk_to_us_keeps_original_direction(self):
+        aliases={'美国 01':'US DIA 01','美国 02':'HK->US 02','美国 03':'US CN2 03','美国 04':'US->HK 04','美国 05':'Unknown'}
+        result=yaml.safe_load(profiles.render(profile(),raw(list(aliases)),original_names=aliases))
+        self.assertEqual(result['proxy-groups'][0]['proxies'],['美国 03','美国 02','美国 01'])
