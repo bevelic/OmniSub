@@ -81,8 +81,9 @@ def origin():
 def fingerprint(s):
     return hashlib.sha256(s.encode()).hexdigest()
 
-def epoch(c):
+def epoch(c,create=True):
     row=c.execute("SELECT v FROM private_kv WHERE k='admin-salt'").fetchone()
+    if not row and not create: return ''
     if not row:
         c.execute("INSERT OR IGNORE INTO private_kv VALUES ('admin-salt',?)",(secrets.token_hex(32),))
         row=c.execute("SELECT v FROM private_kv WHERE k='admin-salt'").fetchone()
@@ -332,7 +333,7 @@ def item(c,key,private=False,detail=False):
     return add_template_yaml(o,c) if private else o
 
 def list_items(c,private=False):
-    builtin_keys=[key for key in BUILTINS if not (os.getenv("OMNISUB_SITE_CATALOG_ONLY")=="1" and profiles.catalog() and key in ("default","direct","lan"))]
+    builtin_keys=[key for key in BUILTINS if not (os.getenv("OMNISUB_SITE_CATALOG_ONLY")=="1" and key in ("default","direct","lan"))]
     keys=builtin_keys+[r['id'] for r in profiles.catalog()]+[r[0] for r in c.execute('SELECT id FROM items'+('' if private else ' WHERE deleted=0 AND version>0')+' ORDER BY rowid')]
     return sorted([item(c,i,private) for i in keys],key=lambda row:row.get('sort_order',100))
 
@@ -361,7 +362,7 @@ def change(key=None):
         require(isinstance(data,dict),'缺少规则内容。')
         action=data.get('action')
         if key in ('default','direct','lan') and action=='default':
-            require(not (os.getenv('OMNISUB_SITE_CATALOG_ONLY')=='1' and profiles.catalog()), '此模板已停止新建。')
+            require(not (os.getenv('OMNISUB_SITE_CATALOG_ONLY')=='1'), '此模板已停止新建。')
             require(type(data.get('revision')) is int and data['revision']==0,'模板版本无效。')
             c.execute("INSERT OR REPLACE INTO defaults VALUES ('template',?)",(key,))
             return jsonify(item=item(c,key,True,True))

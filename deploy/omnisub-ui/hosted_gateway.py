@@ -131,10 +131,6 @@ def remote(url):
     raise InputError("订阅来源重定向次数过多。")
 
 
-def profiles_available():
-    return bool(site_profiles.catalog())
-
-
 def recipe(obj, archived=False):
     check(isinstance(obj, dict) and set(obj) <= {"target", "sources", "list", "ver", "options", "template", "rename_preset"}, "含有不支持的选项。")
     t, src = obj.get("target"), obj.get("sources")
@@ -178,7 +174,7 @@ def recipe(obj, archived=False):
     template = obj.get("template", "default")
     check(isinstance(template, str), "分流模板无效。")
     site = template.startswith('site-')
-    if not archived and os.getenv("OMNISUB_SITE_CATALOG_ONLY") == "1" and profiles_available() and template in ("direct","lan"):
+    if not archived and os.getenv("OMNISUB_SITE_CATALOG_ONLY") == "1" and template in ("direct","lan"):
         check(False, "此模板已停止新建。")
     custom = not site and template not in template_paths
     if custom: center.resolve(template, "template", archived)
@@ -685,7 +681,7 @@ def health():
                        targets=sorted((targets - {"surge"}) | {"surge&ver=" + v for v in surge_versions}),
                        options=sorted(boolean_options | text_options | {"list"}),
                        option_targets={**option_targets, "list": sorted(yaml_targets)},
-                       templates=[] if os.getenv("OMNISUB_SITE_CATALOG_ONLY")=="1" and profiles_available() else templates)
+                       templates=[] if os.getenv("OMNISUB_SITE_CATALOG_ONLY")=="1" else templates)
     finally:c.close()
 
 
@@ -707,13 +703,14 @@ def create():
     template_pin = payload.pop("template_pin", None)
     snapshot = payload.pop("snapshot", None)
     check(snapshot is None or isinstance(snapshot, str), "预览标识无效。")
-    if os.getenv("OMNISUB_SITE_CATALOG_ONLY")=="1" and profiles_available() and payload.get("template") in ("default","direct","lan") and payload.get("target") in template_targets and not payload.get("list"):
+    if os.getenv("OMNISUB_SITE_CATALOG_ONLY")=="1" and payload.get("template") in ("default","direct","lan") and payload.get("target") in template_targets and not payload.get("list"):
         check(False,"此模板已停止新建。")
     if "template" not in payload and payload.get("target") in template_targets and not payload.get("list"):
         payload["template"] = center.preferred_template(payload["target"])
     d = recipe(payload)
     template_epoch = None
     if d.get("template", "").startswith("site-") and center.site_profile(d["template"]).get("locked"):
+        center.require(template_pin is not None and template_pin != "", "请提供模板 PIN。",401)
         template_epoch = center.verify_pin(template_pin)
     check(os.getenv("OMNISUB_SMART_ENABLED","1")=="1" or d.get("options",{}).get("rename_rule",{}).get("mode")!="smart","本站已暂停新建智能改名。")
     check(action!="preview_sources" or os.getenv("OMNISUB_PREVIEW_ENABLED","1")=="1", "本站已暂停新的整批预览。")
@@ -760,8 +757,8 @@ def feed(token):
         d=recipe({"sources":q.get("url","").replace("|","\n"),"target":q.get("target"),"list":q.get("list")=="true",**({"ver":q["ver"]} if "ver" in q else {})})
     if d.get("template", "").startswith("site-") and center.site_profile(d["template"]).get("locked"):
         check(token and center.pin() and isinstance(template_epoch,str), "受限模板链接未授权或已失效。")
-        with center.db(True) as c:
-            check(hmac.compare_digest(template_epoch,center.epoch(c)), "受限模板链接未授权或已失效。")
+        with center.db() as c:
+            check(hmac.compare_digest(template_epoch,center.epoch(c,create=False)), "受限模板链接未授权或已失效。")
     raw = None
     if token and initial:
         try: raw = base64.b64decode(snapshots.get(initial, "export", d)[0])

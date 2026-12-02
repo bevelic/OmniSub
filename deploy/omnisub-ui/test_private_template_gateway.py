@@ -74,3 +74,38 @@ class PrivateTemplateTest(unittest.TestCase):
         self.login()
         response = self.post('/api/admin/rules/'+self.key,dict(action='default', revision=0))
         self.assertEqual(response.status_code,422)
+
+    def test_missing_pin_does_not_consume_attempts(self):
+        for _ in range(8):
+            self.assertEqual(self.post('/api/links', self.data).status_code, 401)
+        with center.db() as c:
+            self.assertEqual(c.execute('SELECT count(*) FROM attempts').fetchone()[0], 0)
+        self.assertEqual(self.post('/api/links', dict(self.data,template_pin='314159')).status_code,200)
+
+    def test_refresh_uses_read_transaction_and_does_not_create_epoch(self):
+        response = self.post('/api/links',dict(self.data,template_pin='314159'))
+        with patch.object(center,'db',wraps=center.db) as connection:
+            self.assertEqual(self.get(response.json['path']).status_code,200)
+        self.assertEqual(connection.call_args_list, [unittest.mock.call()])
+        with center.db(True) as c:
+            c.execute("DELETE FROM private_kv WHERE k='admin-salt'")
+        self.assertEqual(self.get(response.json['path']).status_code,422)
+        with center.db() as c:
+            self.assertIsNone(c.execute("SELECT v FROM private_kv WHERE k='admin-salt'").fetchone())
+
+    def test_catalog_only_enumerates_profiles_once_and_keeps_generic_sub(self):
+        metadata = dict(id=self.key,title=self.profile['title'],targets=['clash'],format=2,locked=True)
+        with patch.dict(os.environ,OMNISUB_SITE_CATALOG_ONLY='1'), patch.object(center.profiles,'catalog',return_value=[metadata]) as catalog:
+            response = self.get('/api/rules')
+            self.assertEqual(response.status_code,200,response.json)
+            catalog.assert_called_once_with()
+            self.assertFalse({'default','direct','lan'} & {item['id'] for item in response.json['items']})
+            self.assertEqual(self.post('/api/links',dict(self.data,template='default')).status_code,422)
+            self.assertEqual(self.get('/sub?target=clash&url=https://example.com/synthetic').status_code,200)
+
+    def test_preview_snapshot_contains_no_pin(self):
+        with patch.object(gateway,'materialize',return_value=['synthetic']), patch.object(gateway,'build',return_value=(self.raw,1,[])), patch.object(gateway.snapshots,'put',return_value=('synthetic-snapshot',123)) as put:
+            response = self.post('/api/links',dict(self.data,template_pin='314159',action='preview_sources'))
+        self.assertEqual(response.status_code,200,response.json)
+        self.assertNotIn('template_pin',json.dumps(put.call_args.args))
+        self.assertNotIn('314159',json.dumps(put.call_args.args))
