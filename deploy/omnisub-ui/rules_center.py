@@ -25,8 +25,15 @@ BUILTINS = {
     "default": ("template","基础代理规则",{"rules":[],"fallback":"PROXY"}),
     "direct": ("template","全部直连",{"rules":[],"fallback":"DIRECT"}),
     "lan": ("template","局域网直连，其余代理",{"rules":[{"type":"IP-CIDR6" if ":" in n else "IP-CIDR","value":n,"action":"DIRECT"} for n in LAN],"fallback":"PROXY"}),
-    "smart": ("rename","中文地区与编号",{"mode":"smart","version":"smart-v1","keep_words":[],"keep_multiplier":False}),
+    "smart": ("rename","经典地区与编号",{"mode":"smart","version":"smart-v1","keep_words":[],"keep_multiplier":False}),
 }
+# New forms select these explicit versions; smart@1 remains the archived algorithm.
+for _key,_title,_words,_numbering in (
+    ('smart-general','通用地区与编号',['Netflix','Disney+','OpenAI','Claude'],'preserve'),
+    ('smart-sequential','地区与顺序编号',['Netflix','Disney+','OpenAI','Claude'],'sequential'),
+    ('smart-labels','地区与业务标签',['Netflix','Disney+','OpenAI','Claude','游戏','家宽','原生','流媒体','IPLC','IEPL','BGP','CN2','GIA'],'preserve'),
+):
+    BUILTINS[_key]=('rename',_title,dict(mode='smart',version='smart-v2',keep_words=_words,keep_multiplier=True,numbering=_numbering))
 
 class RuleError(ValueError):
     def __init__(self, message, status=422):
@@ -283,7 +290,7 @@ def add_template_yaml(o,c=None):
 
 def built(c,key):
     k,t,b=BUILTINS[key];d=c.execute('SELECT id FROM defaults WHERE kind=?',(k,)).fetchone()
-    return dict(id=key,kind=k,title=t,body=b,builtin=True,is_default=key==(d[0] if d else 'default'),version=1,revision=0,deleted=False,targets=TARGETS if k=='template' else [],history=[],draft=None)
+    return dict(id=key,kind=k,title=t,body=b,builtin=True,is_default=key==(d[0] if d else ('smart-general' if k=='rename' else 'default')),version=1,revision=0,deleted=False,targets=TARGETS if k=='template' else [],history=[],draft=None)
 
 def site_profile(key):
     try:
@@ -423,12 +430,12 @@ def match():
 
 def resolve(ref,kind,allow_archived=False):
     require(isinstance(ref,str),'规则引用无效。')
-    m=re.fullmatch(r'(u-[a-f0-9]{20}|smart)@([1-9][0-9]{0,7})',ref)
+    m=re.fullmatch(r'(u-[a-f0-9]{20}|smart|smart-general|smart-sequential|smart-labels)@([1-9][0-9]{0,7})',ref)
     require(m,'请选择已发布的规则版本。')
     key,num=m[1],int(m[2])
-    if key=='smart':
-        require(kind=='rename' and num==1,'预设版本不存在。')
-        return BUILTINS['smart'][2]
+    if key in BUILTINS:
+        require(kind=='rename' and BUILTINS[key][0]=='rename' and num==1,'预设版本不存在。')
+        return BUILTINS[key][2]
     with db() as c:
         r=c.execute('SELECT kind,deleted,body FROM versions JOIN items USING(id) WHERE id=? AND versions.version=?',(key,num)).fetchone()
         require(r and r['kind']==kind and (allow_archived or not r['deleted']),'找不到已发布的规则版本。')

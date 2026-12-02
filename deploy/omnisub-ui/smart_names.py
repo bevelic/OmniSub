@@ -64,21 +64,26 @@ REGION_PATTERNS=region_patterns()
 FLAG=re.compile(r'[\U0001F1E6-\U0001F1FF]{2}')
 
 def validate_rule(rule):
-    if not isinstance(rule,dict) or rule.get('mode')!='smart' or set(rule)-{'mode','version','keep_multiplier','keep_words'}:
+    if not isinstance(rule,dict) or rule.get('mode')!='smart' or set(rule)-{'mode','version','keep_multiplier','keep_words','numbering'}:
         raise RenameError('智能改名参数无效。')
-    if rule.get('version',VERSION)!=VERSION:
+    version=rule.get('version',VERSION)
+    if version not in (VERSION,'smart-v2'):
         raise RenameError('不支持的智能改名版本。')
+    if 'numbering' in rule and (version != 'smart-v2' or rule['numbering'] not in ('preserve','sequential')):
+        raise RenameError('编号方式无效。')
     if type(rule.get('keep_multiplier',False)) is not bool:
         raise RenameError('保留倍率必须为布尔值。')
     words=rule.get('keep_words',[])
     if not isinstance(words,list) or len(words)>16 or any(not isinstance(w,str) or not w.strip() or len(w)>40 or any(ord(c)<32 for c in w) for w in words):
         raise RenameError('保留词最多16项，每项1至40字符。')
-    return {**rule,'version':VERSION}
+    return {**rule,'version':version}
 
 def literal_pattern(word):
     return (r'(?<![A-Za-z0-9])' if word[0].isascii() and word[0].isalnum() else '')+re.escape(word)+(r'(?![A-Za-z0-9])' if word[-1].isascii() and word[-1].isalnum() else '')
 
 def parse_name(name,rule):
+    if rule.get('version') == 'smart-v2':
+        return parse_v2(name,rule)
     if not isinstance(name,str) or len(name)>512 or any(ord(c)<32 or ord(c)==127 for c in name):
         raise RenameError('原名称须为最多512字符且不含控制字符的文本。')
     text=unicodedata.normalize('NFKC',name)
@@ -149,7 +154,8 @@ def allocate(records,rule,key):
     for row in rows:
         if row['region'] and row['number'] is not None: used[row['region']].add(int(row['number']))
     assigned=set()
-    for row in sorted(rows,key=lambda r:(r['_id'],r['before'])):
+    ordered = rows if rule.get('version') == 'smart-v2' and rule.get('numbering') == 'sequential' else sorted(rows,key=lambda r:(r['_id'],r['before']))
+    for row in ordered:
         if not row['_writable']:
             row['warnings'].append('来源没有可写名称，保留原样');continue
         code=row['region']
@@ -167,3 +173,88 @@ def allocate(records,rule,key):
         row['changed']=row['before']!=row['after']
         del row['_id'];del row['_writable'];del row['suffix']
     return rows
+
+
+# smart-v2 is separately dispatched: old recipes without a version remain smart-v1.
+AIRPORTS = {
+ 'JP': ['NRT','HND','KIX','ITM','NGO','FUK','CTS','Nagoya','名古屋','Fukuoka','福冈','福岡','Sapporo','札幌'],
+ 'KR': ['ICN','GMP','PUS','Daejeon','大田'],
+ 'US': ['LAX','JFK','SFO','SEA','ORD','IAD','DFW','SJC','EWR','San Jose','圣何塞','聖何塞','San Francisco','旧金山','舊金山','Chicago','芝加哥','Dallas','达拉斯'],
+ 'HK':['HKG'], 'TW':['TPE','KHH'], 'SG':['SIN'], 'GB':['LHR','MAN'],
+ 'DE':['FRA','MUC'], 'FR':['CDG'], 'CA':['YYZ','YVR'], 'AU':['SYD','MEL'],
+ 'NL':['AMS'], 'IN':['BOM','DEL'], 'TH':['BKK'], 'MY':['KUL'], 'ID':['CGK'],
+ 'PH':['MNL'], 'VN':['HAN','SGN'], 'AE':['DXB'], 'CN':['PEK','PVG','CAN','SZX'],
+}
+
+
+def v2_patterns():
+    result=[]
+    ambiguous={'IN','NO','IS','AT','BE','IT','MY'}
+    for code in COUNTRIES:
+        if code == 'UK': continue
+        aliases=set([COUNTRIES[code]]+ALIASES.get(code,[])+AIRPORTS.get(code,[])+(['UK'] if code == 'GB' else []))
+        fragments=[]
+        for alias in sorted(aliases,key=len,reverse=True):
+            fragments.append((r'(?<![A-Za-z])' if alias[0].isascii() else '')+re.escape(alias)+(r'(?![A-Za-z])' if alias[-1].isascii() else ''))
+        result.append((code,re.compile('|'.join(fragments),re.I)))
+        # Common English words only count as ISO codes in brackets or before a route ID.
+        iso=(r'(?:\[|【)'+code+r'(?=[\s\d_-]|\]|】)' if code in ambiguous else r'(?<![A-Za-z])'+code+r'(?![A-Za-z])')
+        result.append((code,re.compile(iso,0 if code in ambiguous else re.I)))
+    return result
+
+
+V2_PATTERNS=v2_patterns()
+V2_WORD_ALIASES={**WORD_ALIASES, '游戏':['游戏','遊戲','Gaming'], '家宽':['家宽','家寬','住宅','Residential'],
+ '原生':['原生','Native'], '流媒体':['流媒体','流媒體','Streaming'],
+ 'IPLC':['IPLC'], 'IEPL':['IEPL'], 'BGP':['BGP'], 'CN2':['CN2'], 'GIA':['GIA']}
+
+
+def parse_v2(name,rule):
+    if not isinstance(name,str) or len(name)>512 or any(ord(c)<32 or ord(c)==127 for c in name):
+        raise RenameError('原名称须为最多512字符且不含控制字符的文本。')
+    text=unicodedata.normalize('NFKC',name)
+    evidence={}
+    region_text=re.sub(r'(?i)(?<![A-Za-z0-9])CN2(?![A-Za-z0-9])',lambda match:' '*len(match[0]),text)
+    for code,pattern in V2_PATTERNS:
+        for match in pattern.finditer(region_text): evidence.setdefault(code,[]).append(match.span())
+    for match in FLAG.finditer(text):
+        code=''.join(chr(ord(c)-0x1F1E6+65) for c in match[0])
+        if code in COUNTRIES and code != 'UK': evidence.setdefault(code,[]).append(match.span())
+    result={'region':None,'number':None,'number_source':'automatic','warnings':[],'suffix':''}
+    if len(evidence)!=1:
+        result['warnings']=['多个地区，保留原名' if evidence else '未识别地区，保留原名']
+        return result
+    code,spans=next(iter(evidence.items()));result['region']=code
+    multiplier_pattern=r'(?i)(?<![A-Za-z0-9])(?:x|×)\s*(\d+(?:\.\d+)?)(?![\d.])|(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(?:倍|[x×](?![A-Za-z0-9.]))'
+    multipliers={Decimal(a or b) for a,b in re.findall(multiplier_pattern,text)}
+    masked=text
+    metadata=[multiplier_pattern,r'\b(?:hy2|hysteria2|tls\s*1[.]3|ipv[46])\b',r'\b\d{1,3}(?:\.\d{1,3}){3}\b',r'\b20\d\d[-/.]\d\d?[-/.]\d\d?\b',r'\d+(?:\.\d+)?\s*(?:[GMK]bps|[GMK]B/s)',r':\d{2,5}\b',r'(?:port|端口)\s*[:：=]?\s*\d{1,5}\b',r'\b(?:tls|http|quic|hy|hysteria|vless|vmess)\s*\d+(?:\.\d+)*\b']
+    for expression in metadata:
+        masked=re.sub(expression,lambda match:' '*len(match[0]),masked,flags=re.I)
+    # Mask business labels before route-number extraction, including CN2.
+    for word,aliases in V2_WORD_ALIASES.items():
+        for alias in aliases: masked=re.sub(literal_pattern(alias),lambda match:' '*len(match[0]),masked,flags=re.I)
+    candidates=[]
+    if rule.get('numbering','preserve') != 'sequential':
+        for start,end in spans:
+            match=re.match(r'[\s_\-#|:]*([0-9]{1,6})(?![0-9.])',masked[end:])
+            if match:candidates.append(match[1])
+        tail=re.search(r'(?<![A-Za-z0-9.])([0-9]{1,6})\s*(?:\]|】|\))?\s*$',masked)
+        if tail:candidates.append(tail[1])
+        values={int(value) for value in candidates}
+        if len(values)==1:result.update(number=max(candidates,key=len),number_source='original')
+        elif values:result['warnings'].append('编号冲突，自动补号')
+    suffix=[]
+    if rule.get('keep_multiplier'):
+        if len(multipliers)==1:
+            value=format(next(iter(multipliers)),'f')
+            suffix.append('x'+(value.rstrip('0').rstrip('.') if '.' in value else value))
+        elif len(multipliers)>1:result['warnings'].append('倍率冲突，已省略')
+    for selected in rule.get('keep_words',[]):
+        word='Disney+' if selected in ('Disney','Disney Plus') else selected
+        matches=[match for alias in V2_WORD_ALIASES.get(word,[word]) for match in re.finditer(literal_pattern(alias),text,re.I)]
+        negative=r'不支持|不解锁|未解锁|仅部分|部分支持|不|无|非|not\s+|no\s+|partial\s+'
+        if matches and not any(re.search(negative,text[max(0,m.start()-12):m.start()],re.I) or re.match(r'\s*(?:不支持|未解锁|不可用|失败|unavailable|unsupported|blocked|not\b)',text[m.end():],re.I) for m in matches):
+            if word not in suffix:suffix.append(word)
+    result['suffix']=' '.join(suffix)
+    return result
