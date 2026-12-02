@@ -59,8 +59,11 @@ def parse_name(name,rule):
     for start,end in spans:
         m=re.match(r'[\s_\-:]*([0-9]{1,6})(?![0-9.])',masked[end:])
         if m: candidates.append(m[1])
-    tail=re.search(r'(?<![\d.])\b([0-9]{1,6})\s*(?:\]|】|\))?\s*$',masked)
+    tail=re.search(r'(?<![\d.])([0-9]{1,6})\s*(?:\]|】|\))?\s*$',masked)
     if tail: candidates.append(tail[1])
+    # A city/route suffix can touch its number (Seoul8) and may precede a
+    # nonnumeric label. Metadata was masked above, so Hy2/TLS1.3 do not qualify.
+    candidates.extend(m[1] for m in re.finditer(r'(?<![A-Za-z0-9])(?:[A-Za-z]{3,})([0-9]{1,6})(?![0-9.])',masked))
     # City/route suffix such as US Seattle 1; never use a numeric label in the middle.
     values={int(v) for v in candidates}
     if len(values)==1:

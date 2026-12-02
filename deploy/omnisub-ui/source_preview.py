@@ -46,10 +46,22 @@ def unpack(parts):
                 writers.append(('yaml',i,node,doc))
             continue
         p=urlsplit(part);name=unquote(p.fragment);identity=part.partition('#')[0];writable=bool(name);obj=None
-        if p.scheme=='vmess':
+        if p.scheme in {'v2rayn','v2rayng'}:
             writable=False
             try:
-                obj=json.loads(decode(p.netloc+p.path));name=obj.get('ps','');writable=isinstance(name,str) and bool(name)
+                obj=json.loads(decode(p.path.removeprefix('/')))
+                value=obj.get('Remarks')
+                name=value if isinstance(value,str) else unquote(p.fragment)
+                writable=isinstance(value,str) and bool(value)
+                identity={k:v for k,v in obj.items() if k!='Remarks'}
+            except (ValueError,UnicodeError,AttributeError):name=unquote(p.fragment)
+        elif p.scheme=='vmess':
+            writable=False
+            try:
+                obj=json.loads(decode(p.netloc+p.path))
+                value=obj.get('ps')
+                name=value if isinstance(value,str) else unquote(p.fragment)
+                writable=isinstance(value,str) and bool(value)
                 identity={k:v for k,v in obj.items() if k!='ps'}
             except (ValueError,UnicodeError,AttributeError):name=unquote(p.fragment)
         elif p.scheme=='ssr':
@@ -65,19 +77,27 @@ def unpack(parts):
 
 def rewrite(parts,rule,key,target):
     records,writers=unpack(parts);rows=allocate(records,rule,key);out=list(parts)
+    dirty_yaml = {}
     for row,(kind,i,obj,doc) in zip(rows,writers):
         if not row['changed']:continue
         name=row['after']
         if target in {'surge','surfboard','loon','quan','quanx','mellow'} and any(c in name for c in ',=[];#'):
             raise RenameError('节点 '+row['before']+'：目标格式不能表达新名称中的分隔符。')
-        if kind=='yaml':obj['name']=name
+        if kind=='yaml':
+            obj['name']=name
+            dirty_yaml[i]=doc
+        elif kind in {'v2rayn','v2rayng'}:
+            obj['Remarks']=name
+            original=urlsplit(parts[i])
+            out[i]=original.scheme+'://'+original.netloc+'/'+encode(json.dumps(obj,ensure_ascii=False,separators=(',',':')))
         elif kind=='vmess':obj['ps']=name;out[i]='vmess://'+base64.b64encode(json.dumps(obj,ensure_ascii=False,separators=(',',':')).encode()).decode()
         elif kind=='ssr':
             head,fields=obj;fields=[(k,v) for k,v in fields if k!='remarks']+[('remarks',encode(name))]
             out[i]='ssr://'+encode(head+'/?'+urlencode(fields))
         else:out[i]=out[i].partition('#')[0]+'#'+quote(name,safe='')
-    for kind,i,obj,doc in writers:
-        if kind=='yaml':out[i]='data:text/plain;base64,'+base64.b64encode(yaml.safe_dump(doc,allow_unicode=True).encode()).decode()
+    # One serialization per changed source document, never one per node.
+    for i,doc in dirty_yaml.items():
+        out[i]='data:text/plain;base64,'+base64.b64encode(yaml.safe_dump(doc,allow_unicode=True).encode()).decode()
     return out,rows
 
 
@@ -90,6 +110,7 @@ def exported_names(target,raw,ini_sections):
         for group in groups:
             for ref in group.get('proxies',[]):
                 if ref not in available:raise RenameError('导出策略组引用不存在的节点或组。')
+        if len(group_names)!=len(set(group_names)):raise RenameError('导出策略组名称重复。')
         if set(names)&set(group_names):raise RenameError('节点名称与策略组名称冲突。')
     elif target=='singbox':
         doc=json.loads(text);allrows=doc.get('outbounds',[])+doc.get('endpoints',[])

@@ -1,4 +1,15 @@
-"""Offline tests: synthetic data only; engine integration belongs to isolated smoke suite."""
+"""Offline synthetic tests; real engine integration remains an isolated smoke gate.
+
+2026-12-02 local Python 3.14 / PyYAML 6.0.4, one measured run per batch;
+input: one YAML source with 20/200/512 synthetic Trojan records.
+Rows: nodes | old rewrite seconds | new rewrite seconds | unpack seconds | peak bytes
+20  | 0.042993 | 0.016682 | 0.002656 | 139704
+200 | 2.754019 | 0.061339 | 0.025348 | 1416119
+512 | 18.273765 | 0.149735 | 0.064954 | 3874791
+Time excludes fixture creation; peak uses a separate tracemalloc run. The old
+rewrite serialized each whole YAML document once per node; the new path once per
+changed document. These are source-processing timings, not real-export timings.
+"""
 import base64
 from collections import Counter
 import importlib.util
@@ -31,6 +42,19 @@ class SmartTests(unittest.TestCase):
         names=['Vendor US Seattle 1','[DE-03] tail','Vendor KR Seoul 1','Vendor HK city 2']
         self.assertEqual([r['after'] for r in allocate(records(names),RULE,b'key')],['美国 01','德国 03','韩国 01','香港 02'])
         self.assertEqual(rename_names({'mode':'region'},['[US-7]'])[0]['after'],'🇺🇸 美国 7')
+    def test_city_numbers_touching_letters_in_two_batches(self):
+        batches=[['Vendor US-Seattle1','Vendor US-Seattle8','Vendor KR-Seoul1','Vendor KR-Seoul8','HK-Hy2-2'],
+                 ['Vendor US-Seattle8 | IPLC','Vendor US-Seattle1 | IPLC','Vendor KR-Seoul8 | IPLC','Vendor KR-Seoul1 | IPLC','HK-Hy2-2']]
+        expected=[['美国 01','美国 08','韩国 01','韩国 08','香港 02'],
+                  ['美国 08','美国 01','韩国 08','韩国 01','香港 02']]
+        for names,wanted in zip(batches,expected):
+            source=records(names)
+            a=allocate(source,RULE,b'key')
+            b=allocate(list(reversed(source)),RULE,b'key')
+            self.assertEqual([r['after'] for r in a],wanted)
+            self.assertEqual([r['after'] for r in b],list(reversed(wanted)))
+            self.assertTrue(all(r['number_source']=='original' for r in a))
+
     def test_numbers_order_collision(self):
         source=records(['US','US 1','US 01','US 007','US 105','US Hy2 TLS1.3 x3','美国 01'])
         a=allocate(source,RULE,b'key');b=allocate(list(reversed(source)),RULE,b'key')
@@ -84,5 +108,75 @@ class SmartTests(unittest.TestCase):
         with self.assertRaises(RenameError):exported_names('clash',yaml.safe_dump({'proxies':[{'name':'a'}],'proxy-groups':[{'name':'group','proxies':['missing']}]}),{})
         rows=allocate(records(['US']*512),RULE,b'key');self.assertEqual(len({r['after'] for r in rows}),512)
         with self.assertRaises(RenameError):allocate(records(['US']*513),RULE,b'key')
+
+class FormatAndPerformanceTests(unittest.TestCase):
+    def yaml_part(self,n,names=None):
+        return 'data:text/plain;base64,'+base64.b64encode(yaml.safe_dump({'proxies':[
+            {'name': names[i] if names else 'US Seattle '+str(i+1), 'type':'trojan',
+             'server':f'synthetic-{i}.example.com','port':443,'password':'synthetic'} for i in range(n)]}).encode()).decode()
+    def test_yaml_one_dump_and_identity(self):
+        source=self.yaml_part(512)
+        before,_=unpack([source])
+        with patch('source_preview.yaml.safe_dump',wraps=yaml.safe_dump) as dump:
+            changed,rows=rewrite([source],RULE,b'key','clash')
+            self.assertEqual(dump.call_count,1)
+        after,_=unpack(changed)
+        self.assertEqual([r['identity'] for r in before],[r['identity'] for r in after])
+        again,rerows=rewrite(changed,RULE,b'key','clash')
+        self.assertEqual(again,changed);self.assertFalse(any(r['changed'] for r in rerows))
+    def test_unchanged_yaml_is_byte_preserved(self):
+        source=self.yaml_part(2,['custom one','custom two'])
+        with patch('source_preview.yaml.safe_dump',side_effect=AssertionError('unchanged document serialized')):
+            self.assertEqual(rewrite([source],RULE,b'key','clash')[0],[source])
+    def test_v2ray_profile_names_and_writeback(self):
+        for scheme in ['v2rayn','v2rayng']:
+            doc={'Remarks':'US 7','Address':'profile.example.com','Port':443,'Password':'synthetic','ProtoExtraObj':{'Flow':'synthetic'}}
+            uri=scheme+'://trojan/'+base64.urlsafe_b64encode(json.dumps(doc).encode()).decode().rstrip('=')
+            out,rows=rewrite([uri],RULE,b'key',scheme)
+            updated=json.loads(base64.urlsafe_b64decode(out[0].split('/',3)[3]+'='*(-len(out[0].split('/',3)[3])%4)))
+            self.assertEqual(updated,{**doc,'Remarks':'美国 07'})
+            wrapped=base64.b64encode((out[0]+'\n').encode())
+            self.assertEqual(exported_names(scheme,wrapped,{}),['美国 07'])
+    def test_unwritable_vmess_and_allocation_idempotence(self):
+        for doc in [{'add':'vm.example.com','port':443},{'ps':42,'add':'vm.example.com','port':443}]:
+            uri='vmess://'+base64.b64encode(json.dumps(doc).encode()).decode()
+            out,rows=rewrite([uri],RULE,b'key','clash')
+            self.assertEqual(out,[uri]);self.assertFalse(rows[0]['changed'])
+            self.assertIn('来源没有可写名称，保留原样',rows[0]['warnings'])
+        rule={**RULE,'keep_multiplier':True,'keep_words':['OpenAI','AI','Disney+']}
+        source=records(['US 007 x0.70 OpenAI AI Disney+','US TLS1.3 port 443 x3','US 01 x1.234567890123456789012345678901'])
+        first=allocate(source,rule,b'key')
+        second=allocate([{**r,'name':row['after']} for r,row in zip(source,first)],rule,b'key')
+        self.assertEqual([r['after'] for r in first],[r['after'] for r in second])
+        self.assertEqual(first[1]['number_source'],'automatic')
+        self.assertIn('x1.234567890123456789012345678901',first[2]['after'])
+
+    def test_synthetic_output_matrix(self):
+        name='美国 01'
+        doc={'ps':name,'add':'vm.example.com','port':'443','id':'11111111-1111-4111-8111-111111111111'}
+        vmess='vmess://'+base64.b64encode(json.dumps(doc).encode()).decode()
+        ssr='ssr://'+base64.urlsafe_b64encode(('ss.example.com:443:origin:aes-128-cfb:plain:c3ludGhldGlj/?remarks='+base64.urlsafe_b64encode(name.encode()).decode()).encode()).decode()
+        fragment='trojan://synthetic@tr.example.com:443#'+quote(name)
+        for target,lines in [('v2ray',[vmess]),('ssr',[ssr]),('shadowrocket',[vmess,ssr,fragment]),('mixed',[vmess,ssr,fragment])]:
+            wrapped=base64.b64encode(('\n'.join(lines)+'\n').encode())
+            self.assertEqual(exported_names(target,wrapped,{}),[name]*len(lines))
+        for target in ['surge','surfboard','loon','quan']:
+            section='SERVER' if target=='quan' else 'Proxy'
+            ini=f'[{section}]\n{name} = trojan, tr.example.com, 443, password=synthetic\nDIRECT = direct\n'
+            self.assertEqual(exported_names(target,ini,{target:section}),[name])
+        self.assertEqual(exported_names('quanx',f'[server_local]\ntrojan=tr.example.com:443, password=synthetic, tag={name}\n',{'quanx':'server_local'}),[name])
+        self.assertEqual(exported_names('mellow',f'[Endpoint]\n{name}, vmess1, vm.example.com:443\nDIRECT, builtin, freedom\n',{'mellow':'Endpoint'}),[name])
+        for target in ['clash','clashr','stash']:
+            self.assertEqual(exported_names(target,yaml.safe_dump({'proxies':[{'name':name}]}),{}),[name])
+        self.assertEqual(exported_names('singbox',json.dumps({'outbounds':[{'tag':name,'server':'tr.example.com','type':'trojan'},{'tag':'Proxy','type':'selector','outbounds':[name],'default':name}]}),{}),[name])
+        self.assertEqual(exported_names('sssub',json.dumps([{'server':'ss.example.com','remarks':name}]),{}),[name])
+        ssd='ssd://'+base64.b64encode(json.dumps({'servers':[{'server':'ss.example.com','remarks':name}]}).encode()).decode()
+        self.assertEqual(exported_names('ssd',ssd,{}),[name])
+    def test_invalid_references_and_group_collisions(self):
+        for text in ['[Proxy]\nnode = trojan, tr.example.com, 443\n[Proxy Group]\ngroup = select, missing\n',
+                     '[Proxy]\nnode = trojan, tr.example.com, 443\n[Proxy Group]\nnode = select, DIRECT\n']:
+            with self.assertRaises(RenameError):exported_names('surge',text,{'surge':'Proxy'})
+        with self.assertRaises(RenameError):exported_names('singbox',json.dumps({'outbounds':[{'tag':'Proxy','type':'selector','outbounds':['missing']}]}),{})
+        with self.assertRaises(RenameError):exported_names('clash',yaml.safe_dump({'proxies':[],'proxy-groups':[{'name':'g'},{'name':'g'}]}),{})
 
 if __name__=='__main__':unittest.main()
