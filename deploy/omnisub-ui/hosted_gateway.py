@@ -22,6 +22,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 
 import rules_center as center
 import site_profiles
+from stash_input import for_stash_profile
 
 app = Flask(__name__, static_folder=None)
 app.register_blueprint(center.bp)
@@ -538,7 +539,10 @@ def build(d, originals=None, preview=False):
         parts, total, auth = inspect_sources(d["sources"], d.get("options"), d["target"])
         preview_rows = None
     t = d["target"]
-    params = {"target": t, "url": "|".join(parts), "config": template_paths.get(d.get("template", "default"), template_paths["default"]),
+    site_output = d.get("template","").startswith("site-")
+    # Preserve source identity and rename previews; adapt only the final Stash export.
+    export_parts = for_stash_profile(parts) if site_output and t == "stash" else parts
+    params = {"target": t, "url": "|".join(export_parts), "config": template_paths.get(d.get("template", "default"), template_paths["default"]),
               "expand": "true", "insert": "false", "upload": "false",
               **{k: str(v).lower() for k, v in d.get("options", {}).items() if k in boolean_options}}
     if d.get("options", {}).get("emoji") is False:
@@ -549,7 +553,7 @@ def build(d, originals=None, preview=False):
     if d.get("options", {}).get("rename"):
         old, new = d["options"]["rename"].split("@")
         params["rename"] = re.escape(old) + "@" + new
-    if d["list"] or d.get("template","").startswith("site-"):
+    if d["list"] or site_output:
         params["list"] = "true"
     if t == "surge":
         params["ver"] = d["ver"]
@@ -585,7 +589,7 @@ def build(d, originals=None, preview=False):
         check(len(raw) <= 3_000_000, "转换结果过大。")
     if t == "surge":
         raw = b"\n".join(line for line in raw.split(b"\n") if not line.startswith(b"#!MANAGED-CONFIG"))
-    if d.get("template","").startswith("site-"):
+    if site_output:
         try:
             raw = site_profiles.render(center.site_profile(d["template"]),raw)
         except ValueError as e:

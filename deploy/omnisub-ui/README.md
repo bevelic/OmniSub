@@ -56,7 +56,7 @@ python3 deploy/omnisub-ui/batch-rename-check.py https://sub.example.com/
 
 ## 当前托管入口：规则中心和智能改名
 
-部署新版本时使用完整入口 `hosted_gateway.py` 作为 `app.py`，配套复制 `rename_rules.py`、`smart_names.py`、`source_preview.py`、`rules_center.py`、`site_profiles.py` 与固定提交的 UI。上面的补丁链只用于旧版本迁移，不要重新叠加在完整入口上。通过 HTTPS 同源开放 `/rules`、`/api/rules` 和 `/api/admin/{session,unlock,lock,test,rules}`（详情允许 `rules/<id>`）。API 拒绝未解锁管理访问；公开目录仅列发布内容。关闭代理和应用的请求访问日志以及请求体落盘，允许管理表单最多 96 KiB。在公共边缘改写真实来源头 `X-Omnisub-Peer`；只有 Web 端口限制于可信回环代理时才设置 `OMNISUB_TRUST_EDGE=1`。
+部署新版本时使用完整入口 `hosted_gateway.py` 作为 `app.py`，配套复制 `rename_rules.py`、`smart_names.py`、`source_preview.py`、`rules_center.py`、`site_profiles.py`、`stash_input.py` 与固定提交的 UI。上面的补丁链只用于旧版本迁移，不要重新叠加在完整入口上。通过 HTTPS 同源开放 `/rules`、`/api/rules` 和 `/api/admin/{session,unlock,lock,test,rules}`（详情允许 `rules/<id>`）。API 拒绝未解锁管理访问；公开目录仅列发布内容。关闭代理和应用的请求访问日志以及请求体落盘，允许管理表单最多 96 KiB。在公共边缘改写真实来源头 `X-Omnisub-Peer`；只有 Web 端口限制于可信回环代理时才设置 `OMNISUB_TRUST_EDGE=1`。
 
 - 管理 PIN：将六位字符串通过私有部署环境的 `OMNISUB_ADMIN_PIN` 仅注入 Web 服务。不要写进 Git、Dockerfile、前端变量、命令行或日志。缺失或格式错误时，管理关闭，转换可继续。`OMNISUB_ADMIN_ENABLED=0` 可关闭所有管理读写而保持旧链接、公开规则和转换。设置 `OMNISUB_SMART_ENABLED=0` 或 `OMNISUB_PREVIEW_ENABLED=0` 可分别暂停新建智能改名或新的整批预览；已发行的更新链接仍可读取。
 - 将私有持久目录挂载在 `/state`，所有者为容器 Web 用户（当前 UID 10001），目录权限 0700。数据库由 `OMNISUB_RULES_DB` 指定，默认 `/state/rules.sqlite3`；智能命名的独立持久密钥位于同目录。请使用 SQLite 在线备份接口或停止写入后备份，同时保留命名密钥与原 `/run/secrets/link-key`。恢复后用已发布版本和旧订阅读取验收；不要把私有备份加入容器构建上下文。
