@@ -1,0 +1,85 @@
+"""Synthetic rendering checks; no deployment configuration or network access."""
+import copy
+import unittest
+import yaml
+import private_profile as module
+
+
+def fixture(target='clash'):
+    return dict(format=2,title='Synthetic reviewed profile',targets=[target],locked=True,sort_order=0,config={
+        'mode':'rule','proxies':[dict(name='fixed',type='ss',server='fixed.invalid',port=443,password='fixture-fixed')],
+        'proxy-groups':[dict(name='Pick',type='select',proxies=['fixed','REJECT'],use=['input'],filter='^(?=.*Region).*'),
+                        dict(name='No match',type='select',proxies=['REJECT'],use=['input'],filter='never-match')],
+        'rule-providers':{'set':dict(type='http',behavior='classical',format='yaml',url='https://example.com/rules',path='./ruleset/set.yaml',interval=86400)},
+        'rules':['IP-ASN,13335,Pick,no-resolve','RULE-SET,set,Pick,no-resolve','MATCH,Pick']})
+
+
+def input_raw(name='Region one'):
+    return yaml.safe_dump({'proxies':[dict(name=name,type='ss',server='input.invalid',port=443,password='fixture-secret',udp=True,tfo=False)]}).encode()
+
+
+class PrivateProfileTest(unittest.TestCase):
+    def test_clash_preserves_fixed_and_native_groups(self):
+        profile=fixture(); before=copy.deepcopy(profile)
+        self.assertIs(module.validate(profile),profile)
+        result=yaml.safe_load(module.render(profile,input_raw()))
+        self.assertEqual(profile,before)
+        self.assertEqual(result['proxies'],profile['config']['proxies'])
+        self.assertEqual(result['proxy-groups'],profile['config']['proxy-groups'])
+        self.assertEqual(result['proxy-providers']['input']['payload'],yaml.safe_load(input_raw())['proxies'])
+        self.assertEqual(result['rules'],profile['config']['rules'])
+
+    def test_stash_filter_order_and_fallback(self):
+        profile=fixture('stash')
+        result=yaml.safe_load(module.render(profile,input_raw()))
+        self.assertNotIn('proxy-providers',result)
+        self.assertEqual(result['proxy-groups'][0]['proxies'],['fixed','Region one'])
+        self.assertEqual(result['proxy-groups'][1]['proxies'],['REJECT'])
+        self.assertNotIn('filter',result['proxy-groups'][0])
+        self.assertNotIn('use',result['proxy-groups'][0])
+        self.assertEqual(result['proxies'][1],yaml.safe_load(input_raw())['proxies'][0])
+
+    def test_name_conflicts_rejected_without_credentials(self):
+        for name in ('fixed','Pick','DIRECT','x'*129):
+            with self.subTest(name=name),self.assertRaises(ValueError) as caught:
+                module.render(fixture(),input_raw(name))
+            self.assertNotIn('fixture-secret',str(caught.exception))
+        duplicate=yaml.safe_load(input_raw());duplicate['proxies']*=2
+        with self.assertRaises(ValueError): module.render(fixture(),yaml.safe_dump(duplicate))
+
+    def test_policy_graph_and_rules(self):
+        mutations=[
+            lambda c:c['proxy-groups'][0].update(proxies=['Missing']),
+            lambda c:c['proxy-groups'][0].update(proxies=['Pick']),
+            lambda c:c['rules'].insert(0,'MATCH,Pick'),
+            lambda c:c['rules'].append('DOMAIN,example.com,Pick'),
+            lambda c:c['rules'].__setitem__(0,'RULE-SET,absent,Pick'),
+            lambda c:c['rules'].__setitem__(0,'IP-ASN,0,Pick'),
+            lambda c:c['rules'].__setitem__(0,'IP-CIDR,fixture-secret,Pick'),
+            lambda c:c['proxy-groups'][0].update(filter='['),
+            lambda c:c['proxy-groups'][0].update(use=['upstream']),
+            lambda c:c['proxy-groups'][0].update(name='fixed'),
+        ]
+        for mutate in mutations:
+            profile=fixture();mutate(profile['config'])
+            with self.assertRaises(ValueError) as caught: module.validate(profile)
+            self.assertNotIn('fixture-secret',str(caught.exception))
+
+    def test_rejects_unreviewed_management_and_upstream_settings(self):
+        for key in ('secret','external-controller','script','proxy-providers','unknown'):
+            profile=fixture();profile['config'][key]='fixture-secret'
+            with self.assertRaises(ValueError):module.validate(profile)
+        profile=fixture();profile['config']['dns']={'secret':'fixture-secret'}
+        with self.assertRaises(ValueError):module.validate(profile)
+        profile=fixture();profile['config']['rule-providers']['set']['type']='file'
+        with self.assertRaises(ValueError):module.validate(profile)
+
+    def test_rejects_input_provider_and_malformed_yaml(self):
+        for raw in (b'[broken',b'proxy-providers: {remote: {type: http}}',b'null',b'proxies: []'):
+            with self.assertRaises(ValueError):module.render(fixture(),raw)
+
+    def test_preserves_reviewed_optional_settings(self):
+        profile=fixture();profile['config'].update(dns={'enable':True,'nameserver':['https://example.com/dns-query']},tun={'enable':False},profile={'store-selected':True})
+        result=yaml.safe_load(module.render(profile,input_raw()))
+        self.assertEqual(result['dns'],profile['config']['dns'])
+        self.assertEqual(result['profile'],{'store-selected':True})
