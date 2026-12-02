@@ -1,0 +1,615 @@
+"""Anonymous, same-origin access to a private OmniSub. No recipe database or access logs."""
+import base64
+import csv
+import http.client
+import ipaddress
+import json
+import os
+import re
+import socket
+import ssl
+import secrets
+from rename_rules import NameRule, NameBatch, RenameError, rename_names
+from smart_names import validate_rule, allocate
+from source_preview import name_key, rewrite, unpack, exported_names, Snapshots
+from collections import Counter
+from pathlib import Path
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit
+
+import yaml
+from cryptography.fernet import Fernet, InvalidToken
+from flask import Flask, Response, jsonify, request, send_from_directory
+
+app = Flask(__name__, static_folder=None)
+app.config["MAX_CONTENT_LENGTH"] = 8192
+# Lazy initialization keeps health/public catalog usable without reading secrets.
+def link_seal():
+    return Fernet(Path(os.environ.get("OMNISUB_LINK_KEY_FILE", "/run/secrets/link-key")).read_bytes().strip())
+snapshots = Snapshots()
+yaml_targets = {"clash", "clashr", "stash"}
+ini_sections = {"surge": "Proxy", "surfboard": "Proxy", "loon": "Proxy",
+                "quan": "SERVER", "quanx": "server_local", "mellow": "Endpoint"}
+uri_targets = {
+    "ss": {"ss"}, "ssr": {"ssr"}, "v2ray": {"vmess"}, "v2rayn": {"v2rayn"},
+    "v2rayng": {"v2rayn", "v2rayng"}, "trojan": {"trojan"}, "vless": {"vless"},
+    "hysteria2": {"hy2", "hysteria2"}, "mixed": None, "shadowrocket": None,
+}
+targets = yaml_targets | ini_sections.keys() | uri_targets.keys() | {"singbox", "ssd", "sssub"}
+surge_versions = ("2", "3", "4", "5", "6")
+boolean_options = {"sort", "append_type", "emoji", "add_emoji", "remove_emoji",
+                   "tfo", "udp", "scv", "tls13"}
+text_options = {"include", "exclude", "filename", "rename", "rename_rule"}
+# UI and request validation share this capability map; unsupported controls are hidden.
+node_options = {"sort", "append_type", "emoji", "add_emoji", "remove_emoji", "include", "exclude", "filename", "rename", "rename_rule"}
+option_targets = {
+    **{key: sorted(targets) for key in node_options},
+    "udp": ["clash", "clashr", "stash", "surge", "loon", "surfboard", "quanx", "singbox"],
+    "tfo": ["clash", "clashr", "surge", "loon", "surfboard", "quanx", "singbox", "mellow"],
+    "scv": ["clash", "clashr", "stash", "surge", "loon", "surfboard", "quan", "quanx", "singbox", "v2rayn", "v2rayng", "mellow"],
+    "tls13": ["surge", "surfboard", "quanx"],
+}
+template_targets = sorted(yaml_targets | ini_sections.keys() | {"singbox"})
+templates = [
+    {"id": "default", "label": "本站默认规则", "targets": template_targets},
+    {"id": "direct", "label": "全部直连", "targets": template_targets},
+    {"id": "lan", "label": "局域网直连，其余代理", "targets": template_targets},
+]
+template_paths = {"default": "base/public.ini", "direct": "base/public-direct.ini", "lan": "base/public-lan.ini"}
+schemes = {"ss", "ssr", "vmess", "vless", "trojan", "hy2", "hysteria2", "tuic", "hysteria", "anytls"}
+LIMIT = 512_000
+blocked = set(os.environ.get("DENY_IPS", "").split(","))
+assets = Path(__file__).parent / "www"
+
+
+class InputError(ValueError):
+    pass
+
+
+def check(ok, message):
+    if not ok:
+        raise InputError(message)
+
+
+def b64(text):
+    return base64.b64decode(text + "=" * (-len(text) % 4), altchars=b"-_", validate=True)
+
+
+def remote(url):
+    for _ in range(3):
+        p = urlsplit(url)
+        check(p.scheme == "https" and p.hostname and not p.username and not p.password
+              and p.port in (443, None) and p.hostname.lower().rstrip(".") != os.environ["PUBLIC_HOST"],
+              "订阅来源必须是其他站点的公开 HTTPS 地址（443 端口）。")
+        addresses = [x[4][0] for x in socket.getaddrinfo(p.hostname, 443, type=socket.SOCK_STREAM)]
+        for addr in addresses:
+            ip = ipaddress.ip_address(addr)
+            check(ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local)
+                  and not (ip.version == 6 and (ip.ipv4_mapped or ip.sixtofour or ip.teredo
+                      or ip in ipaddress.ip_network("64:ff9b::/96"))) and addr not in blocked, "来源不能指向内网或本机。")
+        check(addresses, "订阅来源没有公网地址。")
+        conn = http.client.HTTPSConnection(p.hostname, timeout=6, context=ssl.create_default_context())
+        conn._create_connection = lambda _, timeout, source_address=None: socket.create_connection((addresses[0], 443), timeout)
+        try:
+            conn.request("GET", (p.path or "/") + ("?" + p.query if p.query else ""),
+                         headers={"User-Agent":"clash.meta (OmniSub)", "Accept-Encoding":"identity"})
+            r = conn.getresponse()
+            if r.status in (301, 302, 303, 307, 308):
+                url = urljoin(url, r.getheader("Location", "")); continue
+            check(r.status == 200, "订阅来源未返回可用内容。")
+            data = r.read(LIMIT + 1)
+            check(0 < len(data) <= LIMIT, "每份来源最多 500 KB。")
+            return data.decode("utf-8-sig").strip()
+        finally:
+            conn.close()
+    raise InputError("订阅来源重定向次数过多。")
+
+
+def recipe(obj):
+    check(isinstance(obj, dict) and set(obj) <= {"target", "sources", "list", "ver", "options", "template"}, "含有不支持的选项。")
+    t, src = obj.get("target"), obj.get("sources")
+    check(isinstance(t, str) and t in targets and isinstance(src, str) and 0 < len(src.encode()) <= 4200,
+          "请选择格式，来源合计最多 4.2 KB。")
+    check(type(obj.get("list", False)) is bool and (not obj.get("list") or t in yaml_targets), "仅 YAML 支持节点列表。")
+    check("ver" not in obj or (t == "surge" and str(obj["ver"]) in surge_versions), "Surge 支持版本 2 至 6。")
+    opts = obj.get("options", {})
+    check(isinstance(opts, dict) and set(opts) <= boolean_options | text_options,
+          "含有不支持的可选参数。")
+    opts = dict(opts)
+    for key, value in opts.items():
+        check(t in option_targets[key], "所选客户端不支持该可选参数。")
+        if key == "rename_rule":
+            try:
+                if isinstance(value, dict) and value.get("mode") == "smart": opts[key] = validate_rule(value)
+                else: NameRule(value)
+            except RenameError as error: raise InputError(str(error))
+            continue
+        if key in boolean_options:
+            check(type(value) is bool, "开关必须为布尔值。")
+        else:
+            check(isinstance(value, str) and len(value) <= (100 if key == "filename" else 120)
+                  and not any(ord(c) < 32 or ord(c) == 127 for c in value),
+                  "文本参数过长或含有控制字符。")
+            if key == "rename":
+                pieces = value.split("@")
+                check(len(pieces) == 2 and all(0 < len(piece) <= 40 and piece.strip()
+                      and all(c.isalnum() or c in " _-." for c in piece) for piece in pieces),
+                      "重命名请使用 原文@新文，两段各最多 40 字，仅支持文字、数字、空格、下划线、短横和点号。")
+            if key == "filename":
+                check(re.fullmatch(r"[\w .()-]{1,100}", value) is not None
+                      and bool(value.strip()) and value.strip() not in {".", ".."}, "文件名含有不支持的字符。")
+    check(not ("rename" in opts and "rename_rule" in opts), "请选择一种重命名方式。")
+    check(not ("emoji" in opts and ({"add_emoji", "remove_emoji"} & opts.keys())),
+          "Emoji 总开关不能与添加、移除选项同时使用。")
+    template = obj.get("template", "default")
+    check(isinstance(template, str) and template in template_paths and (template == "default" or (t in template_targets and not obj.get("list"))),
+          "所选模板不适用于当前客户端或节点列表。")
+    return {"target": t, "sources": src.strip(), "list": obj.get("list", False),
+            **({"ver": str(obj.get("ver", "6"))} if t == "surge" else {}),
+            **({"options": opts} if opts else {}),
+            **({"template": template} if template != "default" else {})}
+
+
+def inspect_sources(src, options=None, output_target=None):
+    options = options or {}
+    def selected(name):
+        name = str(name).casefold()
+        return (not options.get("include") or options["include"].casefold() in name) and (not options.get("exclude") or options["exclude"].casefold() not in name)
+    parts, count, pins, auth = [], 0, False, []
+    volume = 0
+    rule = options.get("rename_rule")
+    compiled_rule = NameBatch(rule) if rule else None
+    def rename(name):
+        if not compiled_rule: return name
+        after = compiled_rule.add(name)["after"]
+        if after != name and output_target in ini_sections and any(c in after for c in ",=[];#"):
+            raise InputError("此客户端的节点名称不能包含逗号、等号、方括号或注释分隔符，请调整重命名规则。")
+        return after
+    def add(text, root=False):
+        nonlocal count, pins, volume
+        volume += len(text.encode())
+        check(volume <= LIMIT * 2, "合并后的订阅过大。")
+        lines = [s.strip() for s in text.splitlines() if s.strip() and not s.lstrip().startswith("#")]
+        if not lines:
+            raise InputError("没有找到节点。")
+        if not all("://" in s and re.match(r"^[A-Za-z0-9+.-]+://",s) for s in lines):
+            if len(lines)==1 and re.fullmatch(r"[\w+/=_-]+",lines[0],re.ASCII):
+                decoded=b64(lines[0]).decode()
+                check("://" in decoded or "proxies:" in decoded,"未识别的订阅内容。")
+                return add(decoded)
+            check(not any(isinstance(t,(yaml.tokens.AnchorToken,yaml.tokens.AliasToken)) for t in yaml.scan(text)), "暂不接受带 YAML 锚点的来源。")
+            doc=yaml.safe_load(text)
+            check(isinstance(doc,dict) and not doc.get("proxy-providers") and isinstance(doc.get("proxies"),list), "请提供节点链接或带 proxies 的 YAML，嵌套订阅请直接填写原地址。")
+            check(all(isinstance(n, dict) and isinstance(n.get("name"), str) for n in doc["proxies"]), "YAML 节点缺少名称。")
+            rows=[n for n in doc["proxies"] if selected(n["name"])]
+            if not rows: return
+            for n in rows:
+                check(isinstance(n,dict) and isinstance(n.get("name"),str) and n.get("server") and n.get("port"),"YAML 节点缺少名称、地址或端口。")
+                pins |= any(str(k).lower() in ("fingerprint","server-cert-fingerprint","pinsha256","certificate-public-key-sha256") and n[k] for k in n)
+                if n.get("type") in ("hysteria2","hy2"):
+                    pw=n.get("auth",n.get("password"))
+                    check(isinstance(pw,str) and pw and pw==n.get("password",pw),"Hysteria2 的认证字段为空或不一致。")
+                    n.update(auth=pw,password=pw)
+                    auth.append((str(n["server"]).lower(),int(n["port"]),pw))
+            if compiled_rule:
+                for node in rows: node["name"] = rename(node["name"])
+            count+=len(rows)
+            parts.append("data:text/plain;base64,"+base64.b64encode(yaml.safe_dump({"proxies":rows},allow_unicode=True).encode()).decode())
+            return
+        for line in lines:
+            check("|" not in line.partition("#")[0], "每个来源请单独写一行。")
+            p=urlsplit(line)
+            if "|" in p.fragment:
+                line = line.partition("#")[0] + "#" + quote(unquote(p.fragment), safe="")
+            if p.scheme=="https" and root:
+                add(remote(line)); continue
+            check(p.scheme in schemes and len(line)<=16384,"存在不支持的来源或嵌套网址。")
+            name = unquote(p.fragment)
+            can_rename = bool(name)
+            if p.scheme == "vmess":
+                can_rename = False
+                try:
+                    doc = json.loads(b64(p.netloc + p.path))
+                    if isinstance(doc, dict) and isinstance(doc.get("ps"), str):
+                        name = doc["ps"]
+                        can_rename = bool(name)
+                except (ValueError, UnicodeError): pass
+            if p.scheme == "ssr":
+                can_rename = False
+                try:
+                    decoded = b64(p.netloc + p.path).decode()
+                    query = decoded.partition("/?")[2]
+                    remarks = dict(parse_qsl(query)).get("remarks")
+                    if remarks:
+                        name = b64(remarks).decode()
+                        can_rename = bool(name)
+                except (ValueError, UnicodeError): pass
+            if not selected(name): continue
+            changed = rename(name) if compiled_rule and can_rename else name
+            if changed != name:
+                if p.scheme == "vmess":
+                    doc = json.loads(b64(p.netloc+p.path))
+                    doc["ps"] = changed
+                    line = "vmess://"+base64.b64encode(json.dumps(doc,ensure_ascii=False,separators=(",",":")).encode()).decode()
+                elif p.scheme == "ssr":
+                    decoded = b64(p.netloc+p.path).decode()
+                    server, sep, query = decoded.partition("/?")
+                    fields = parse_qsl(query, keep_blank_values=True)
+                    encoded_name = base64.urlsafe_b64encode(changed.encode()).decode().rstrip("=")
+                    fields = [(key,value) for key,value in fields if key!="remarks"]+[("remarks",encoded_name)]
+                    line = "ssr://"+base64.urlsafe_b64encode((server+"/?"+urlencode(fields)).encode()).decode().rstrip("=")
+                else:
+                    line = line.partition("#")[0]+"#"+quote(changed,safe="")
+
+            pins |= any(k.lower() in ("pinsha256","fingerprint","server-cert-fingerprint") for k,_ in parse_qsl(p.query))
+            if p.scheme in ("hy2","hysteria2"):
+                secret=unquote(p.netloc.rpartition("@")[0])
+                check(secret and p.hostname,"Hysteria2 节点缺少认证或服务器地址。")
+                # Current release can leave percent escapes in exported credentials.
+                check("%" not in p.netloc.rpartition("@")[0], "此版本不能可靠转换含转义口令的 Hysteria2 链接，请改用节点 YAML。")
+                auth.append((p.hostname.lower(),p.port or 443,secret))
+            count+=1;parts.append(line)
+    check(sum(s.strip().startswith("https://") for s in src.splitlines())<=4,"一次最多合并 4 个订阅。")
+    add(src,True)
+    check(0<count<=512,"一次可转换 1 至 512 个节点。")
+    check(not pins,"此版本尚不能在所有格式保留证书指纹，已停止转换。请在对应客户端使用原配置。")
+    return parts,count,auth
+
+
+def request_engine(params):
+    path="/sub?"+urlencode(params)
+    check(len(path)<750_000,"合并后的节点过大。")
+    c=http.client.HTTPConnection("engine",25500,timeout=16)
+    try:
+        c.request("GET",path); r=c.getresponse()
+        check(r.status==200,"OmniSub 无法生成所选格式，请检查来源和客户端。")
+        raw=r.read(3_000_001)
+    finally:c.close()
+    check(0<len(raw)<=3_000_000,"转换结果为空或过大。")
+    return raw
+
+
+def inline_clash_subscriptions(raw, params, parts):
+    """Materialize the synthetic data providers for the existing public template."""
+    result = yaml.safe_load(raw)
+    providers = result.get("proxy-providers")
+    if not providers:
+        return raw
+
+    message = "站点模板无法安全展开这组 Mihomo 节点，已停止生成。"
+    data_sources = {part for part in parts if part.startswith("data:text/plain;base64,")}
+    check(isinstance(providers, dict) and all(
+        isinstance(entry, dict) and entry.get("type") == "http" and entry.get("url") in data_sources
+        for entry in providers.values()
+    ), message)
+
+    # public.ini has one select group matching every supplied node, then DIRECT.
+    # If the template changes, don't silently rewrite any more complex groups.
+    groups = result.get("proxy-groups")
+    check(isinstance(groups, list) and len(groups) == 1 and isinstance(groups[0], dict), message)
+    group = groups[0]
+    direct_names = [node["name"] for node in result.get("proxies", [])]
+    check(group.get("type") == "select" and group.get("filter") == ".*"
+          and set(group.get("use") or []) == set(providers)
+          and group.get("proxies") == direct_names + ["DIRECT"], message)
+
+    inline = yaml.safe_load(request_engine({**params, "list": "true"}))
+    rows = inline.get("proxies")
+    check(isinstance(rows, list) and all(
+        isinstance(node, dict) and isinstance(node.get("name"), str) for node in rows
+    ), message)
+    names = [node["name"] for node in rows]
+    check(len(set(names)) == len(names) and group.get("name") not in names
+          and "DIRECT" not in names, message)
+    group["proxies"] = names + ["DIRECT"]
+    del group["use"], group["filter"], result["proxy-providers"]
+    result["proxies"] = rows
+    out = yaml.safe_dump(result, allow_unicode=True, sort_keys=False).encode()
+    check(len(out) <= 3_000_000, "转换结果过大。")
+    return out
+
+
+def count_output(t, raw):
+    """Count real nodes and extract the Hysteria2 credentials that must survive conversion."""
+    auth = []
+    if t in yaml_targets:
+        rows = yaml.safe_load(raw)["proxies"]
+        field = "auth" if t == "stash" else "password"
+        auth = [(str(n.get("server")).lower(), int(n["port"]), n.get(field))
+                for n in rows if n.get("type") == "hysteria2"]
+        return len(rows), auth
+    if t in ini_sections:
+        section = re.escape(ini_sections[t])
+        block = re.search(rf"^\[{section}\][ \t]*\r?\n(.*?)(?=^\[|\Z)", raw.decode(), re.I | re.M | re.S)
+        check(block, "OmniSub 没有生成所选客户端的代理配置。")
+        lines = [line.strip() for line in block[1].splitlines()
+                 if line.strip() and not line.lstrip().startswith(("#", ";"))]
+        if t == "mellow":
+            rows = [next(csv.reader([line], skipinitialspace=True)) for line in lines]
+            return sum(len(r) > 2 and r[1].strip().lower() != "builtin" for r in rows), auth
+        if t == "quanx":
+            # Each entry starts with the protocol to the left of "="; the
+            # first CSV value is the server address, not a protocol name.
+            return sum(bool(re.match(r"^[a-z0-9-]+\s*=\s*[^,]+,", line, re.I)) for line in lines), auth
+        rows = []
+        for line in lines:
+            _, sep, value = line.partition("=")
+            if sep:
+                fields = next(csv.reader([value.strip()], skipinitialspace=True))
+                if (len(fields) >= 2 and re.fullmatch(r"[\w-]+", fields[0], re.ASCII)
+                        and fields[0].lower() not in {"direct", "reject", "reject-tinygif"}):
+                    rows.append(fields)
+        if t in {"surge", "loon"}:
+            for row in rows:
+                if len(row) >= 4 and row[0].lower() in {"hysteria2", "hy2"}:
+                    if t == "surge":
+                        opts = dict(v.strip().split("=", 1) for v in row[3:] if "=" in v)
+                        password = opts.get("password")
+                    else:
+                        password = row[3]
+                    auth.append((row[1].strip().lower(), int(row[2]), password))
+        # Until credentials in other INI dialects can be verified, the shared
+        # equivalence check rejects Hysteria2 input rather than risking data loss.
+        return len(rows), auth
+    if t == "singbox":
+        doc = json.loads(raw)
+        rows = [r for r in doc.get("outbounds", []) if r.get("server")
+                and r.get("type") not in {"direct", "block", "dns", "selector", "urltest"}]
+        endpoints = [r for r in doc.get("endpoints", []) if r.get("type") == "wireguard"]
+        auth = [(str(r["server"]).lower(), int(r["server_port"]), r.get("password"))
+                for r in rows if r.get("type") == "hysteria2"]
+        return len(rows) + len(endpoints), auth
+    if t in {"ssd", "sssub"}:
+        if t == "ssd":
+            check(raw.startswith(b"ssd://"), "OmniSub 没有生成 SSD 订阅。")
+            doc = json.loads(b64(raw[6:].decode().strip()))
+        else:
+            doc = json.loads(raw)
+        rows = doc if t == "sssub" and isinstance(doc, list) else doc["servers"]
+        check(isinstance(rows, list) and all(isinstance(r, dict) and r.get("server") for r in rows),
+              "OmniSub 没有生成有效的 Shadowsocks 订阅。")
+        return len(rows), auth
+    links = [urlsplit(line) for line in b64(raw.decode().strip()).decode().splitlines() if line.strip()]
+    expected = uri_targets[t]
+    check(all(link.scheme and (link.netloc or link.path) and (expected is None or link.scheme in expected)
+              for link in links), "OmniSub 返回了所选格式不支持的节点链接。")
+    for p in links:
+        if p.scheme in {"hysteria2", "hy2"}:
+            auth.append((p.hostname.lower(), p.port or 443, unquote(p.netloc.rpartition("@")[0])))
+        elif t in {"v2rayn", "v2rayng"} and p.netloc == "hysteria2":
+            row = json.loads(b64(p.path.removeprefix("/")))
+            auth.append((row["Address"].lower(), int(row["Port"]), row.get("Password")))
+    return len(links), auth
+
+
+def materialize(d):
+    # Fetch once with the existing SSRF/size protections, before option filtering.
+    return inspect_sources(d["sources"])[0]
+
+
+def prepare_parts(d, originals):
+    options = dict(d.get("options", {}))
+    rule = options.get("rename_rule")
+    smart = isinstance(rule, dict) and rule.get("mode") == "smart"
+    if smart: options.pop("rename_rule")
+    parts, total, auth = [], 0, []
+    for original in originals:
+        source = b64(original.partition(",")[2]).decode() if original.startswith("data:") else original
+        # Empty filtered subparts are allowed; the complete set must remain nonempty.
+        try: subparts, count, credentials = inspect_sources(source, options, d["target"])
+        except InputError as error:
+            if str(error) == "一次可转换 1 至 512 个节点。": continue
+            raise
+        parts.extend(subparts); total += count; auth.extend(credentials)
+    check(0 < total <= 512, "一次可转换 1 至 512 个节点。")
+    rows = None
+    if smart: parts, rows = rewrite(parts, rule, name_key(), d["target"])
+    if rows is None:
+        before, _ = unpack(originals); after, _ = unpack(parts)
+        def selected_record(r):
+            name = r["name"].casefold()
+            return (not options.get("include") or options["include"].casefold() in name) and (not options.get("exclude") or options["exclude"].casefold() not in name)
+        before = [r for r in before if selected_record(r)]
+        rows = [{"before": a["name"], "after": b["name"], "changed": a["name"] != b["name"], "warnings": []} for a, b in zip(before, after)]
+        if rule: rename_names(rule, [r["name"] for r in before])
+    return parts, total, auth, rows
+
+
+def build(d, originals=None, preview=False):
+    smart = d.get("options", {}).get("rename_rule", {}).get("mode") == "smart"
+    if smart or originals is not None or preview:
+        originals = materialize(d) if originals is None else originals
+        parts, total, auth, preview_rows = prepare_parts(d, originals)
+    else:
+        parts, total, auth = inspect_sources(d["sources"], d.get("options"), d["target"])
+        preview_rows = None
+    t = d["target"]
+    params = {"target": t, "url": "|".join(parts), "config": template_paths[d.get("template", "default")],
+              "expand": "true", "insert": "false", "upload": "false",
+              **{k: str(v).lower() for k, v in d.get("options", {}).items() if k in boolean_options}}
+    if d.get("options", {}).get("emoji") is False:
+        params.pop("emoji", None)
+        params.update(add_emoji="false", remove_emoji="false")
+    if t == "singbox" and d.get("template") == "lan":
+        params["config"] = "base/public-lan-singbox.ini"
+    if d.get("options", {}).get("rename"):
+        old, new = d["options"]["rename"].split("@")
+        params["rename"] = re.escape(old) + "@" + new
+    if d["list"]:
+        params["list"] = "true"
+    if t == "surge":
+        params["ver"] = d["ver"]
+    raw = request_engine(params)
+    if t in {"clash", "clashr"} and not d["list"] and any(part.startswith("data:") for part in parts):
+        raw = inline_clash_subscriptions(raw, params, parts)
+    # The engine has different option overlay paths for URI and synthetic YAML inputs.
+    # Materialized Mihomo nodes are local output, so apply only explicitly requested
+    # UDP/TFO fields after provider expansion and preserve all defaults otherwise.
+    requested = {key: d.get("options", {})[key] for key in ("udp", "tfo")
+                 if key in d.get("options", {})}
+    if t in {"clash", "clashr"} and requested:
+        document = yaml.safe_load(raw)
+        check(isinstance(document, dict) and isinstance(document.get("proxies"), list),
+              "无法为当前 Mihomo 输出应用 UDP/TFO 设置。")
+        check(not document.get("proxy-providers"),
+              "UDP/TFO 需要内联节点，当前来源无法安全展开。")
+        for node in document["proxies"]:
+            check(isinstance(node, dict), "Mihomo 节点格式无效。")
+            tcp_types = {"ss", "ssr", "vmess", "vless", "trojan", "http", "socks5"}
+            datagram_types = {"hysteria", "hysteria2", "tuic"}
+            for key, value in requested.items():
+                if node.get(key) is value:
+                    continue
+                if node.get("type") in tcp_types:
+                    node[key] = value
+                elif node.get("type") in datagram_types and ((key == "udp" and value) or (key == "tfo" and not value)):
+                    # Datagram transports already require UDP and cannot use TCP Fast Open.
+                    continue
+                else:
+                    raise InputError("当前节点协议无法表达所选 UDP/TFO 设置，请恢复后端默认或更换节点。")
+        raw = yaml.safe_dump(document, allow_unicode=True, sort_keys=False).encode()
+        check(len(raw) <= 3_000_000, "转换结果过大。")
+    if t == "surge":
+        raw = b"\n".join(line for line in raw.split(b"\n") if not line.startswith(b"#!MANAGED-CONFIG"))
+    written, actual_auth = count_output(t, raw)
+    check(Counter(actual_auth) == Counter(auth), "转换后的 Hysteria2 认证与来源不一致，已停止交付。")
+    check(written == total, "所选格式不能完整保留这组节点，已停止生成。请按协议拆分或更换格式。")
+    if smart or preview:
+        final_names = exported_names(t, raw, ini_sections)
+        check(len(final_names) == total, "无法逐项核对目标导出的节点名称，已停止生成。")
+        check(all(isinstance(n, str) and n.strip() for n in final_names), "目标格式没有可展示的节点名称，无法完整预览。")
+        check(len(set(final_names)) == len(final_names), "目标导出存在重复名称，已停止生成。")
+        # Match by name when unchanged; engine sort/emoji/type overlays may reorder.
+        generated = [r["after"] for r in preview_rows]
+        expected = Counter(generated)
+        # A format exporter must not silently alter generated names. Explicit display
+        # overlays are handled below only when a reversible mapping is established.
+        opts = d.get("options", {})
+        overlays = opts.get("append_type") or opts.get("emoji") or opts.get("add_emoji") or opts.get("remove_emoji")
+        if Counter(final_names) != expected:
+            check(overlays, "目标导出改写了节点名称，无法核对一一对应关系，请更换目标或名称。")
+            available=list(final_names)
+            for row in preview_rows:
+                candidates=[n for n in available if row["after"] in n or re.sub(r"^[\U0001F1E6-\U0001F1FF]{2}\s*", "", row["after"]) == n]
+                check(len(candidates) == 1, "显示选项导致名称无法唯一对应，请调整 Emoji 或类型设置。")
+                row["after"]=candidates[0];available.remove(candidates[0])
+        for row in preview_rows: row["changed"] = row["before"] != row["after"]
+    if preview: return raw, written, preview_rows
+    return raw, written
+
+
+@app.errorhandler(Exception)
+def failed(e):
+    from werkzeug.exceptions import HTTPException
+    if isinstance(e,HTTPException):return jsonify(error=e.name),e.code
+    return jsonify(error=str(e) if isinstance(e,(InputError,RenameError)) else "读取来源或转换失败，请检查来源后重试。"),422
+
+
+@app.after_request
+def headers(r):
+    r.headers.update({"Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff",
+                      "Content-Security-Policy":"default-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'","X-Robots-Tag":"noindex"})
+    return r
+
+
+@app.get("/")
+def index():return send_from_directory(assets,"index.html")
+
+
+@app.get("/favicon.svg")
+@app.get("/favicon.ico")
+@app.get("/apple-touch-icon.png")
+def brand_icon():return send_from_directory(assets,request.path.lstrip("/"))
+
+
+@app.get("/assets/<name>")
+def asset(name):
+    check(name in {"app.js","style.css"},"资源不存在。")
+    return send_from_directory(assets,name)
+
+
+@app.get("/healthz")
+def health():
+    c=http.client.HTTPConnection("engine",25500,timeout=2)
+    try:
+        c.request("GET","/healthz");r=c.getresponse()
+        if not (r.status == 200 and r.read(16).strip() == b"ok"):
+            return "unavailable\n", 503
+        if request.args.get("capabilities") != "1":
+            return "ok\n", 200
+        c.request("GET", "/version", headers={"Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"})
+        r = c.getresponse()
+        version = re.fullmatch(rb"(?:OmniSub|SubConverter-Extended) (v?[\w.+-]+) backend", r.read(512).strip())
+        if r.status != 200 or version is None:
+            return jsonify(error="无法确认本站后端版本。"), 503
+        return jsonify(backend="OmniSub", version=version[1].decode(),
+                       targets=sorted((targets - {"surge"}) | {"surge&ver=" + v for v in surge_versions}),
+                       options=sorted(boolean_options | text_options | {"list"}),
+                       option_targets={**option_targets, "list": sorted(yaml_targets)},
+                       templates=templates)
+    finally:c.close()
+
+
+@app.post("/api/links")
+def create():
+    payload = request.get_json()
+    check(isinstance(payload, dict), "转换参数无效。")
+    action = payload.pop("action", "convert")
+    if action == "preview_rename":
+        check(set(payload) == {"rule", "names"}, "预览参数无效。")
+        rule = payload["rule"]
+        if isinstance(rule, dict) and rule.get("mode") == "smart":
+            names = payload["names"]
+            check(isinstance(names, list) and 0 < len(names) <= 512, "一次预览支持1至512个名称。")
+            return jsonify(rows=allocate([{"name": n, "identity": n} for n in names], rule, b"sample-only"), final=False)
+        return jsonify(rows=rename_names(rule, payload["names"]), final=False)
+    check(action in ("convert", "diagnose", "preview_sources"), "转换操作无效。")
+    snapshot = payload.pop("snapshot", None)
+    check(snapshot is None or isinstance(snapshot, str), "预览标识无效。")
+    d = recipe(payload)
+    owner = request.cookies.get("omnisub_preview") or secrets.token_urlsafe(32)
+    originals = snapshots.get(snapshot, owner, d) if snapshot else None
+    if action == "preview_sources":
+        originals = materialize(d) if originals is None else originals
+        _, count, rows = build(d, originals, preview=True)
+        token, expires = snapshots.put(owner, d, originals)
+        response = jsonify(snapshot=token, expires_at=expires, count=count, target=d["target"], rows=rows, final=True)
+        response.set_cookie("omnisub_preview", owner, secure=True, httponly=True, samesite="Strict", max_age=300)
+        return response
+    first_raw, count = build(d, originals)
+    if action == "diagnose":
+        return jsonify(status="ok", count=count, target=d["target"],
+                       **({"ver": d["ver"]} if "ver" in d else {}))
+    if originals is not None:
+        initial, _ = snapshots.put("export", d, [base64.b64encode(first_raw).decode()])
+        d = {**d, "initial_snapshot": initial}
+    token=link_seal().encrypt(json.dumps(d,ensure_ascii=False,separators=(",",":")).encode()).decode()
+    check(len(token)<6500,"更新地址过长，请改用原订阅网址。")
+    return jsonify(path="/s/"+token,count=count)
+
+
+@app.get("/s/<token>")
+@app.get("/sub",defaults={"token":None})
+def feed(token):
+    if token:
+        try:
+            decoded=json.loads(link_seal().decrypt(token.encode()))
+            initial=decoded.pop("initial_snapshot", None)
+            d=recipe(decoded)
+        except (InvalidToken,ValueError):return jsonify(error="更新地址无效。"),404
+    else:
+        q=request.args
+        check(set(q)<={"url","target","list","ver"} and all(len(q.getlist(k))==1 for k in q) and q.get("list","false") in {"true","false"}, "转换参数无效。")
+        d=recipe({"sources":q.get("url","").replace("|","\n"),"target":q.get("target"),"list":q.get("list")=="true",**({"ver":q["ver"]} if "ver" in q else {})})
+    raw = None
+    if token and initial:
+        try: raw = base64.b64decode(snapshots.get(initial, "export", d)[0])
+        except RenameError: pass  # Expired first-export cache: normal subscription refresh.
+    if raw is None: raw,_=build(d)
+    t = d["target"]
+    ext = ("yaml" if t in yaml_targets else "json" if t in {"sssub", "singbox"}
+           else "conf" if t in ini_sections else "txt")
+    filename = d.get("options", {}).get("filename", "omnisub-"+d["target"]).strip()
+    if not filename.lower().endswith("."+ext): filename += "."+ext
+    disposition = (f'attachment; filename*=UTF-8\'\'{quote(filename, safe="")}' if "filename" in d.get("options", {})
+                   else f'attachment; filename="omnisub-{d["target"]}.{ext}"')
+    return Response(raw,content_type="text/plain; charset=utf-8",headers={"Content-Disposition": disposition})
