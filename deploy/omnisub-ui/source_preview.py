@@ -86,7 +86,12 @@ def unpack(parts):
 
 
 def rewrite(parts,rule,key,target):
-    records,writers=unpack(parts);rows=allocate(records,rule,key);out=list(parts)
+    records,writers=unpack(parts);rows=allocate(records,rule,key)
+    return write_names(parts, writers, rows, target), rows
+
+
+def write_names(parts, writers, rows, target):
+    out=list(parts)
     dirty_yaml = {}
     for row,(kind,i,obj,doc) in zip(rows,writers):
         if not row['changed']:continue
@@ -108,7 +113,7 @@ def rewrite(parts,rule,key,target):
     # One serialization per changed source document, never one per node.
     for i,doc in dirty_yaml.items():
         out[i]='data:text/plain;base64,'+base64.b64encode(yaml.safe_dump(doc,allow_unicode=True).encode()).decode()
-    return out,rows
+    return out
 
 
 def exported_names(target,raw,ini_sections):

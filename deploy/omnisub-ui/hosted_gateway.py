@@ -10,9 +10,11 @@ import re
 import socket
 import ssl
 import secrets
+from contextvars import ContextVar
+from time import monotonic
 from rename_rules import NameRule, NameBatch, RenameError, rename_names
 from smart_names import validate_rule, allocate
-from source_preview import name_key, rewrite, unpack, exported_names, Snapshots
+from source_preview import name_key, rewrite, write_names, unpack, exported_names, Snapshots
 from collections import Counter
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit
@@ -131,7 +133,7 @@ def remote(url):
             else:
                 check(addr not in blocked, "来源不能指向内网或本机。")
         check(addresses, "订阅来源没有公网地址。")
-        conn = http.client.HTTPSConnection(p.hostname, timeout=6, context=ssl.create_default_context())
+        conn = http.client.HTTPSConnection(p.hostname, timeout=remaining_timeout(6), context=ssl.create_default_context())
         conn._create_connection = lambda _, timeout, source_address=None: socket.create_connection((addresses[0], 443), timeout)
         try:
             conn.request("GET", (p.path or "/") + ("?" + p.query if p.query else ""),
@@ -286,15 +288,6 @@ def inspect_sources(src, options=None, output_target=None, capture=False):
             check(isinstance(doc,dict) and not doc.get("proxy-providers") and isinstance(doc.get("proxies"),list), "请提供节点链接或带 proxies 的 YAML，嵌套订阅请直接填写原地址。")
             check(all(isinstance(n, dict) and isinstance(n.get("name"), str) for n in doc["proxies"]), "YAML 节点缺少名称。")
             rows=[n for n in doc["proxies"] if selected(n["name"])]
-            if output_target == "stash" and not capture:
-                issues = []
-                udp_off = sum(n.get("type") == "vless" and n.get("udp") is False for n in rows)
-                vmess_fp = sum(n.get("type") == "vmess" and bool(n.get("client-fingerprint")) for n in rows)
-                if udp_off: issues.append(f"{udp_off} 个 VLESS 节点要求关闭 UDP")
-                if vmess_fp: issues.append(f"{vmess_fp} 个 VMess 节点指定了 TLS 客户端指纹")
-                if issues:
-                    raise InputError("当前 Stash 导出无法保留以下设置：" + "；".join(issues) +
-                                     "。请选择 Clash(Mihomo)，或筛选兼容的节点后再生成。")
             if not rows: return
             for n in rows:
                 if n.get("type") in ("hysteria2","hy2") and n.get("ports") is not None:
@@ -377,10 +370,21 @@ def inspect_sources(src, options=None, output_target=None, capture=False):
     return parts,count,auth
 
 
+_conversion_deadline = ContextVar("conversion_deadline", default=None)
+
+
+def remaining_timeout(limit):
+    deadline = _conversion_deadline.get()
+    if deadline is None: return limit
+    left = deadline - monotonic()
+    check(left > 0, "转换超时，请稍后重试。")
+    return min(limit, left)
+
+
 def request_engine(params):
     path="/sub?"+urlencode(params)
     check(len(path)<750_000,"合并后的节点过大。")
-    c=http.client.HTTPConnection("engine",25500,timeout=16)
+    c=http.client.HTTPConnection("engine",25500,timeout=remaining_timeout(16))
     try:
         c.request("GET",path); r=c.getresponse()
         check(r.status==200,"OmniSub 无法生成所选格式，请检查来源和客户端。")
@@ -434,7 +438,11 @@ def count_output(t, raw):
     """Count real nodes and extract the Hysteria2 credentials that must survive conversion."""
     auth = []
     if t in yaml_targets:
-        rows = yaml.safe_load(raw)["proxies"]
+        document = yaml.safe_load(raw)
+        check(isinstance(document, dict) and "proxies" in document, "转换结果缺少节点列表。")
+        rows = document["proxies"]
+        if rows is None: rows = []  # Some engine builds serialize an empty sequence as null.
+        check(isinstance(rows,list) and all(isinstance(n,dict) for n in rows), "转换结果的节点列表无效。")
         field = "auth" if t == "stash" else "password"
         auth = [hy2_endpoint(n.get("server"), n["port"], n.get(field), n.get("ports"))
                 for n in rows if n.get("type") == "hysteria2"]
@@ -566,22 +574,122 @@ def match_display(rows, exported, opts):
         row["after"] = candidates[0]
 
 
-def build(d, originals=None, preview=False):
+def _subset(parts, writers, keep):
+    """Keep source order and exact surviving options, including duplicate names."""
+    if len(keep) == len(writers):
+        return parts
+    by_part = {}
+    for pos, (kind, i, obj, _) in enumerate(writers):
+        if pos in keep:
+            by_part.setdefault(i, []).append(obj if kind == "yaml" else None)
+    out = []
+    for i, part in enumerate(parts):
+        if i not in by_part: continue
+        if part.startswith("data:"):
+            doc = yaml.safe_dump({"proxies": by_part[i]}, allow_unicode=True, sort_keys=False)
+            out.append("data:text/plain;base64," + base64.b64encode(doc.encode()).decode())
+        else:
+            out.append(part)
+    return out
+
+
+def _flag_off(value):
+    return value is False or isinstance(value, str) and value.casefold().strip() in {"false", "0"}
+
+
+def _stash_reason(kind, fields):
+    if kind == "vless" and _flag_off(fields.get("udp")):
+        return "VLESS：无法确认 Stash 会对该节点禁用 UDP"
+    if kind == "vmess" and any(fields.get(k) for k in ("client-fingerprint", "fp")):
+        return "VMess：Stash 无法保留指定的 TLS 客户端指纹"
+    return None
+
+
+def _candidates(d, parts, skips):
+    records, writers = unpack(parts)
+    opts = d.get("options", {})
+    allowed = {"ss":{"ss","ssr"}, "ssr":{"ss","ssr"}, "ssd":{"ss","ssr"}, "sssub":{"ss","ssr"}, "vless":{"vless"},
+               "v2ray":{"vmess"}, "trojan":{"trojan"}, "hysteria2":{"hy2","hysteria2"}}
+    pin_keys = {"fingerprint","server-cert-fingerprint","pinsha256","certificate-public-key-sha256"}
+    keep = set()
+    for i, (record, (kind, part, obj, _)) in enumerate(zip(records, writers)):
+        name = record["name"].casefold()
+        if (opts.get("include") and opts["include"].casefold() not in name or
+                opts.get("exclude") and opts["exclude"].casefold() in name):
+            continue
+        if kind == "yaml":
+            fields = obj
+            kind = str(fields.get("type", "")).casefold()
+        else:
+            fields = dict(parse_qsl(urlsplit(parts[part]).query))
+            if kind == "vmess" and isinstance(obj, dict): fields.update(obj)
+        pins_in_source = any(str(k).casefold() in pin_keys and v for k,v in fields.items())
+        reason = _stash_reason(kind, fields) if d["target"] == "stash" else None
+        if d["target"] in allowed and kind not in allowed[d["target"]]:
+            reason = "目标格式不支持此节点协议"
+        if pins_in_source: reason = "目标格式无法安全保留该节点的证书指纹"
+        if reason: skips[reason] += 1
+        else: keep.add(i)
+    check(keep or not skips, "没有可供当前客户端使用的节点。请更换客户端或订阅来源。")
+    check(keep, "筛选后没有节点。")
+    return _subset(parts, writers, keep)
+
+
+class _PartialExport(Exception):
+    pass
+
+
+def build(d, originals=None, preview=False, skips=None):
+    token = _conversion_deadline.set(monotonic() + 25)
+    try:
+        return _convert(d, originals, preview, Counter() if skips is None else skips)
+    finally:
+        _conversion_deadline.reset(token)
+
+
+def _convert(d, originals, preview, skips):
+    originals = materialize(d) if originals is None else originals
+    selected = _candidates(d, originals, skips)
+    try:
+        return _build(d, selected, preview)
+    except _PartialExport as error:
+        params, parts, total, written = error.args
+    # Identify a partial engine export with disposable ASCII names. Never try to
+    # infer lost identities from sorted, duplicated, or transformed display names.
+    records, writers = unpack(parts)
+    check(len(records) == total and 0 <= written < total, "无法核对导出的节点数量。")
+    check(written > 0, "没有可供当前客户端使用的节点。请更换客户端或订阅来源。")
+    labels = ["OmniSubProbe%04d" % i for i in range(total)]
+    check(all(kind not in ("ssr", "vmess", "v2rayn", "v2rayng") or obj is not None
+              for kind, _, obj, _ in writers), "无法识别部分节点的名称，已停止生成。")
+    marked = write_names(parts, writers, [{"after": n, "changed": True} for n in labels], d["target"])
+    if d["target"] == "stash": marked = for_stash_profile(marked)
+    probe = {k:v for k,v in params.items() if k not in ("rename","append_type","emoji","sort")}
+    probe.update(url="|".join(marked), add_emoji="false", remove_emoji="false")
+    if d["target"] in yaml_targets: probe["list"] = "true"
+    names = exported_names(d["target"], request_engine(probe), ini_sections)
+    observed = set(names)
+    check(len(observed) == len(names) == written and observed.issubset(labels),
+          "无法唯一核对客户端保留的节点，已停止生成。")
+    _, original_writers = unpack(selected)
+    check(len(original_writers) == total, "无法核对筛选后的来源。")
+    kept = _subset(selected, original_writers, {i for i,n in enumerate(labels) if n in observed})
+    skips["目标客户端无法导出该节点的协议或参数"] += total - written
+    try: return _build(d, kept, preview)
+    except _PartialExport: raise InputError("两次转换结果不一致，已停止生成。") from None
+
+
+def _build(d, originals, preview=False):
     smart = d.get("options", {}).get("rename_rule", {}).get("mode") == "smart"
     profile = center.site_profile(d['template']) if d.get('template','').startswith('site-') else None
     name_options = {'rename_rule','rename','emoji','add_emoji','remove_emoji','append_type'}
     public_routes = bool(profile and site_profiles.has_site_routes(profile))
     preserve_membership = public_routes or bool(profile and profile.get('format',1) == 2 and name_options.intersection(d.get('options',{})))
-    if smart or originals is not None or preview or preserve_membership:
-        originals = materialize(d) if originals is None else originals
-        parts, total, auth, preview_rows = prepare_parts(d, originals)
-    else:
-        parts, total, auth = inspect_sources(d["sources"], d.get("options"), d["target"])
-        preview_rows = None
+    parts, total, auth, preview_rows = prepare_parts(d, originals)
     t = d["target"]
     site_output = d.get("template","").startswith("site-")
     # Preserve source identity and rename previews; adapt only the final Stash export.
-    export_parts = for_stash_profile(parts) if site_output and t == "stash" else parts
+    export_parts = for_stash_profile(parts) if t == "stash" else parts
     params = {"target": t, "url": "|".join(export_parts), "config": template_paths.get(d.get("template", "default"), template_paths["default"]),
               "expand": "true", "insert": "false", "upload": "false",
               **{k: str(v).lower() for k, v in d.get("options", {}).items() if k in boolean_options}}
@@ -638,6 +746,7 @@ def build(d, originals=None, preview=False):
     elif not site_output and d.get("template","default") not in template_paths:
         raw = center.rule_output(t, raw, center.resolve(d["template"], "template", True))
     written, actual_auth = count_output(t, raw)
+    if written < total: raise _PartialExport(params, parts, total, written)
     check(Counter(row[:3] for row in actual_auth) == Counter(row[:3] for row in auth), "转换后的 Hysteria2 认证与来源不一致，已停止交付。")
     check(Counter(actual_auth) == Counter(auth), "所选格式未完整保留 Hysteria2 跳跃端口，请更换目标格式。")
     check(written == total, "所选格式不能完整保留这组节点，已停止生成。请按协议拆分或更换格式。")
@@ -762,16 +871,19 @@ def create():
     check(action!="preview_sources" or os.getenv("OMNISUB_PREVIEW_ENABLED","1")=="1", "本站已暂停新的整批预览。")
     owner = request.cookies.get("omnisub_preview") or secrets.token_urlsafe(32)
     originals = snapshots.get(snapshot, owner, d) if snapshot else None
+    skips = Counter()
+    def skip_fields():
+        return {"skipped_count":sum(skips.values()), "skip_reasons":dict(skips)} if skips else {}
     if action == "preview_sources":
         originals = materialize(d) if originals is None else originals
-        _, count, rows = build(d, originals, preview=True)
+        _, count, rows = build(d, originals, preview=True, skips=skips)
         token, expires = snapshots.put(owner, d, originals)
-        response = jsonify(snapshot=token, expires_at=expires, count=count, target=d["target"], rows=rows, final=True)
+        response = jsonify(snapshot=token, expires_at=expires, count=count, target=d["target"], rows=rows, final=True, **skip_fields())
         response.set_cookie("omnisub_preview", owner, secure=True, httponly=True, samesite="Strict", max_age=300)
         return response
-    first_raw, count = build(d, originals)
+    first_raw, count = build(d, originals, skips=skips)
     if action == "diagnose":
-        return jsonify(status="ok", count=count, target=d["target"],
+        return jsonify(status="ok", count=count, target=d["target"], **skip_fields(),
                        **({"ver": d["ver"]} if "ver" in d else {}))
     if originals is not None:
         initial, _ = snapshots.put("export", d, [base64.b64encode(first_raw).decode()])
@@ -784,7 +896,7 @@ def create():
     if template_epoch: d["template_epoch"] = template_epoch
     token=link_seal().encrypt(json.dumps(d,ensure_ascii=False,separators=(",",":")).encode()).decode()
     check(len(token)<6500,"更新地址过长，请改用原订阅网址。")
-    return jsonify(path="/s/"+token,count=count)
+    return jsonify(path="/s/"+token,count=count, **skip_fields())
 
 
 @app.get("/s/<token>")

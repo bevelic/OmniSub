@@ -1,5 +1,7 @@
 """Offline tests for legacy subscription addresses and the outbound transport."""
 import base64
+import json
+from collections import Counter
 import os
 import ssl
 import unittest
@@ -178,13 +180,61 @@ class HoppingSourcesTest(unittest.TestCase):
             gw.build(d)
 
 class StashSourceFidelity(unittest.TestCase):
-    def test_explicit_transport_requirements_fail_before_silent_loss(self):
-        import yaml
-        def sample(name,kind,**extra):
-            return dict(name=name,type=kind,server='edge.invalid',port=443,**extra)
-        src=yaml.safe_dump({'proxies':[sample('A','vless',udp=False),sample('B','vmess',**{'client-fingerprint':'chrome'}),sample('C','ss')]})
-        with self.assertRaisesRegex(gw.InputError,'1 个 VLESS.*1 个 VMess'):
-            gw.inspect_sources(src,{},'stash')
-        _,written,auth=gw.inspect_sources(src,{'include':'C'},'stash')
-        self.assertEqual(written,1)
-        self.assertEqual(gw.inspect_sources(src,{},'clash')[1],3)
+    def sample(self, name, kind, **options):
+        return dict(name=name, type=kind, server="edge.invalid", port=443, **options)
+
+    def engine(self, params):
+        nodes = []
+        for part in params["url"].split("|"):
+            if part.startswith("data:"):
+                nodes.extend(yaml.safe_load(gw.b64(part.partition(",")[2]))["proxies"])
+            else:
+                names, _ = gw.unpack([part])
+                nodes.extend(self.sample(row["name"], part.partition(":")[0]) for row in names)
+        # Simulate a documented limitation reported only by the final engine.
+        return yaml.safe_dump({"proxies":[n for n in reversed(nodes) if not n.get("not-supported")]}).encode()
+
+    def recipe(self, nodes, **opts):
+        return gw.recipe(dict(target="stash", list=True, sources=yaml.safe_dump({"proxies":nodes}), options=opts))
+
+    def test_mixed_nodes_filters_before_renaming_and_does_not_mutate(self):
+        nodes=[self.sample("N A","vless",udp=False),self.sample("N B","vmess",tls=True,**{"client-fingerprint":"chrome"}),
+               self.sample("N C","vless",udp=True),self.sample("N D","vless"),self.sample("hidden","vless",udp=False)]
+        d=self.recipe(nodes,include="N ",rename_rule={"mode":"literal","find":"N","replace":"Edge"})
+        originals=gw.materialize(d); saved=list(originals); skips=Counter()
+        with patch.object(gw,"request_engine",side_effect=self.engine) as engine:
+            raw,n,rows=gw.build(d,originals,preview=True,skips=skips)
+        self.assertEqual(engine.call_count,1)
+        self.assertEqual((n,list(skips.values()),originals),(2,[1,1],saved))
+        self.assertEqual([(r["before"],r["after"]) for r in rows],[("N C","Edge C"),("N D","Edge D")])
+        self.assertEqual([x.get("udp") for x in yaml.safe_load(raw)["proxies"]],[None,True])
+        clash={**d,"target":"clash"}
+        self.assertEqual(gw._candidates(clash, originals, Counter()),gw.inspect_sources(d["sources"],{"include":"N "})[0])
+
+    def test_all_skipped_or_user_filtered_do_not_call_engine(self):
+        for opts,reason in [({},"没有可供"),({"include":"unmatched"},"筛选")]:
+            with self.subTest(opts=opts), patch.object(gw,"request_engine") as engine:
+                with self.assertRaisesRegex(gw.InputError,reason):gw.build(self.recipe([self.sample("x","vless",udp=False)],**opts))
+                engine.assert_not_called()
+
+    def test_link_sources_handle_local_flags_and_preserve_siblings(self):
+        vm="vmess://"+base64.b64encode(json.dumps({"ps":"vm","tls":"tls","fp":"chrome"}).encode()).decode()
+        vl="vless://example@edge.invalid:443?udp=false#one"
+        d=dict(target="stash",list=True,sources="\n".join([vm,vl,NODE]))
+        with patch.object(gw,"request_engine",side_effect=self.engine):
+            skips=Counter();raw,count=gw.build(d,skips=skips)
+        self.assertEqual((count,sum(skips.values())),(1,2))
+        self.assertEqual(yaml.safe_load(raw)["proxies"][0]["name"],"Sample")
+
+    def test_unreported_engine_omissions_are_reconciled_even_when_sorted(self):
+        nodes=[self.sample("A","vmess"),self.sample("B","ss",**{"not-supported":True}),self.sample("C","ss")]
+        d=self.recipe(nodes)
+        with patch.object(gw,"request_engine",side_effect=self.engine) as engine:
+            skips=Counter();raw,n,rows=gw.build(d,preview=True,skips=skips)
+        self.assertEqual((n,engine.call_count,sum(skips.values())),(2,3,1))
+        self.assertEqual([r["before"] for r in rows],["A","C"])
+        self.assertEqual([n["name"] for n in yaml.safe_load(raw)["proxies"]],["C","A"])
+        with patch.object(gw,"request_engine",return_value=yaml.safe_dump({"proxies":[nodes[0]]}).encode()),self.assertRaisesRegex(gw.InputError,"无法唯一核对"):
+            gw.build(d)
+        with patch.object(gw,"request_engine",side_effect=gw.InputError("engine offline")),self.assertRaisesRegex(gw.InputError,"engine offline"):
+            gw.build(d)
