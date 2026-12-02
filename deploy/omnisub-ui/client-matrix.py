@@ -43,9 +43,9 @@ def recipe(t='clash',src=SS,v=None,**extra):
  if v is not None:d['ver']=str(v)
  return d
 
-def make(d):
+def make(d, skipped=0):
  status,mime,raw=request('/api/links',d);assert status==200 and mime=='application/json'
- doc=json.loads(raw);assert doc.get('count')==len(d['sources'].splitlines())
+ doc=json.loads(raw);assert doc.get('skipped_count',0)==skipped and doc.get('count')+skipped==len(d['sources'].splitlines())
  path=doc.get('path');assert isinstance(path,str) and path.startswith('/s/') and len(path)>30
  status,mime,raw=request(path);assert status==200 and mime=='text/plain' and raw
  return raw.decode()
@@ -86,11 +86,14 @@ def capabilities():
  assert set(d['targets']) == {t if v is None else f'{t}&ver={v}' for t,v in CHOICES}
  assert set(d['options']) == set(d['option_targets'])
  assert {'list','sort','append_type','emoji','add_emoji','remove_emoji','tfo','udp','scv','include','exclude','filename'} <= set(d['options'])
- assert {item['id'] for item in d['templates']} == {'default','direct','lan'}
+ if d['templates']:
+  assert {item['id'] for item in d['templates']} == {'default','direct','lan'}
+ else:
+  status,_,body=request('/api/rules');assert status==200 and any(i.get('kind')=='template' and i.get('site_profile') for i in json.loads(body)['items'])
 
 def diagnose():
  status,mime,raw=request('/api/links',recipe(action='diagnose'));assert status==200 and mime=='application/json'
- d=json.loads(raw);assert d.get('status')=='ok' and d.get('count')==1
+ d=json.loads(raw);assert d.get('status')=='ok' and d.get('count')==1 and d.get('by_protocol')=={'ss':1} and d['output_mode']=='config'
  assert not any(k in d for k in ('path','token','link'))
  assert b'/s/' not in raw and b'synthetic-password' not in raw
 
@@ -119,7 +122,10 @@ check('capabilities',capabilities)
 check('diagnose-without-token',diagnose)
 check('clash-sort-and-append-type',options)
 check('unknown-option-rejected',lambda:rejected(recipe(options={'unrecognized_option':True})))
-check('partial-node-loss-rejected',lambda:rejected(recipe('ss',SS+'\n'+VL)))
+def partial():
+ text=make(recipe('ss',SS+'\n'+VL), skipped=1)
+ assert count_output('ss',text)==1 and decode64(text.strip()).startswith('ss://')
+check('partial-compatible-only',partial)
 check('Surge5-VLESS-rejected',lambda:rejected(recipe('surge',VL,5)))
 def surge6_vless():
  text=make(recipe('surge',VL,6));assert count_output('surge',text)==1 and 'vless' in text.lower()

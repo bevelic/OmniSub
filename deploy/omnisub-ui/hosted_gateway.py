@@ -434,9 +434,17 @@ def inline_clash_subscriptions(raw, params, parts):
     return out
 
 
-def count_output(t, raw):
+def count_output(t, raw, protocols=None):
     """Count real nodes and extract the Hysteria2 credentials that must survive conversion."""
     auth = []
+    def counted(kinds):
+        if protocols is not None:
+            aliases = {"shadowsocks":"ss", "shadowsocksr":"ssr", "hy2":"hysteria2", "vmess1":"vmess"}
+            allowed = schemes | {"socks", "socks5", "https", "http", "snell", "wireguard"}
+            for kind in kinds:
+                key = str(kind).lower()
+                key = aliases.get(key, key)
+                if key in allowed: protocols[key] += 1
     if t in yaml_targets:
         document = yaml.safe_load(raw)
         check(isinstance(document, dict) and "proxies" in document, "转换结果缺少节点列表。")
@@ -446,6 +454,7 @@ def count_output(t, raw):
         field = "auth" if t == "stash" else "password"
         auth = [hy2_endpoint(n.get("server"), n["port"], n.get(field), n.get("ports"))
                 for n in rows if n.get("type") == "hysteria2"]
+        counted(n.get("type") for n in rows)
         return len(rows), auth
     if t in ini_sections:
         section = re.escape(ini_sections[t])
@@ -455,11 +464,15 @@ def count_output(t, raw):
                  if line.strip() and not line.lstrip().startswith(("#", ";"))]
         if t == "mellow":
             rows = [next(csv.reader([line], skipinitialspace=True)) for line in lines]
-            return sum(len(r) > 2 and r[1].strip().lower() != "builtin" for r in rows), auth
+            rows = [r for r in rows if len(r)>2 and r[1].strip().lower() != "builtin"]
+            counted(r[1].strip() for r in rows)
+            return len(rows), auth
         if t == "quanx":
             # Each entry starts with the protocol to the left of "="; the
             # first CSV value is the server address, not a protocol name.
-            return sum(bool(re.match(r"^[a-z0-9-]+\s*=\s*[^,]+,", line, re.I)) for line in lines), auth
+            kinds = [m[1] for line in lines if (m := re.match(r"^([a-z0-9-]+)\s*=\s*[^,]+,", line, re.I))]
+            counted(kinds)
+            return len(kinds), auth
         rows = []
         for line in lines:
             _, sep, value = line.partition("=")
@@ -481,6 +494,7 @@ def count_output(t, raw):
                     auth.append(hy2_endpoint(row[1].strip(), row[2], password, ports))
         # Until credentials in other INI dialects can be verified, the shared
         # equivalence check rejects Hysteria2 input rather than risking data loss.
+        counted(r[0] for r in rows)
         return len(rows), auth
     if t == "singbox":
         doc = json.loads(raw)
@@ -490,6 +504,7 @@ def count_output(t, raw):
         auth = [hy2_endpoint(r["server"], r.get("server_port"), r.get("password"),
                              ",".join(r["server_ports"]) if "server_ports" in r else None)
                 for r in rows if r.get("type") == "hysteria2"]
+        counted(r.get("type") for r in (*rows, *endpoints))
         return len(rows) + len(endpoints), auth
     if t in {"ssd", "sssub"}:
         if t == "ssd":
@@ -500,6 +515,7 @@ def count_output(t, raw):
         rows = doc if t == "sssub" and isinstance(doc, list) else doc["servers"]
         check(isinstance(rows, list) and all(isinstance(r, dict) and r.get("server") for r in rows),
               "OmniSub 没有生成有效的 Shadowsocks 订阅。")
+        counted("ss" for r in rows)
         return len(rows), auth
     links = [urlsplit(line) for line in b64(raw.decode().strip()).decode().splitlines() if line.strip()]
     expected = uri_targets[t]
@@ -511,6 +527,7 @@ def count_output(t, raw):
         elif t in {"v2rayn", "v2rayng"} and p.netloc == "hysteria2":
             row = json.loads(b64(p.path.removeprefix("/")))
             auth.append(hy2_endpoint(row["Address"], row["Port"], row.get("Password"), row.get("Ports") or None))
+    counted(p.netloc if p.scheme in {"v2rayn","v2rayng"} else p.scheme for p in links)
     return len(links), auth
 
 
@@ -699,23 +716,32 @@ def _candidates(d, parts, skips):
     return _subset(parts, writers, keep)
 
 
+def stash_nodes_only(raw):
+    # The Stash engine emits default policy groups even when list=true.
+    # The carrier profile supplies its own policies after node conversion.
+    doc = yaml.safe_load(raw)
+    check(isinstance(doc, dict) and "proxies" in doc and isinstance(doc["proxies"], (list, type(None))),
+          "转换结果缺少节点列表。")
+    return yaml.safe_dump({"proxies": doc["proxies"] or []}, allow_unicode=True, sort_keys=False).encode()
+
+
 class _PartialExport(Exception):
     pass
 
 
-def build(d, originals=None, preview=False, skips=None):
+def build(d, originals=None, preview=False, skips=None, protocols=None):
     token = _conversion_deadline.set(monotonic() + 25)
     try:
-        return _convert(d, originals, preview, Counter() if skips is None else skips)
+        return _convert(d, originals, preview, Counter() if skips is None else skips, protocols)
     finally:
         _conversion_deadline.reset(token)
 
 
-def _convert(d, originals, preview, skips):
+def _convert(d, originals, preview, skips, protocols=None):
     originals = materialize(d) if originals is None else originals
     selected = _candidates(d, originals, skips)
     try:
-        return _build(d, selected, preview)
+        return _build(d, selected, preview, protocols)
     except _PartialExport as error:
         params, parts, total, written = error.args
     # Identify a partial engine export with disposable ASCII names. Never try to
@@ -731,7 +757,9 @@ def _convert(d, originals, preview, skips):
     probe = {k:v for k,v in params.items() if k not in ("rename","append_type","emoji","sort")}
     probe.update(url="|".join(marked), add_emoji="false", remove_emoji="false")
     if d["target"] in yaml_targets: probe["list"] = "true"
-    names = exported_names(d["target"], request_engine(probe), ini_sections)
+    probe_raw = request_engine(probe)
+    if d["target"] == "stash": probe_raw = stash_nodes_only(probe_raw)
+    names = exported_names(d["target"], probe_raw, ini_sections)
     observed = set(names)
     check(len(observed) == len(names) == written and observed.issubset(labels),
           "无法唯一核对客户端保留的节点，已停止生成。")
@@ -739,11 +767,11 @@ def _convert(d, originals, preview, skips):
     check(len(original_writers) == total, "无法核对筛选后的来源。")
     kept = _subset(selected, original_writers, {i for i,n in enumerate(labels) if n in observed})
     skips["目标客户端无法导出该节点的协议或参数"] += total - written
-    try: return _build(d, kept, preview)
+    try: return _build(d, kept, preview, protocols)
     except _PartialExport: raise InputError("两次转换结果不一致，已停止生成。") from None
 
 
-def _build(d, originals, preview=False):
+def _build(d, originals, preview=False, protocols=None):
     smart = d.get("options", {}).get("rename_rule", {}).get("mode") == "smart"
     profile = center.site_profile(d['template']) if d.get('template','').startswith('site-') else None
     name_options = {'rename_rule','rename','emoji','add_emoji','remove_emoji','append_type'}
@@ -802,6 +830,8 @@ def _build(d, originals, preview=False):
         check(len(raw) <= 3_000_000, "转换结果过大。")
     if t == "surge":
         raw = b"\n".join(line for line in raw.split(b"\n") if not line.startswith(b"#!MANAGED-CONFIG"))
+    if t == "stash" and params.get("list") == "true":
+        raw = stash_nodes_only(raw)
     raw = restore_locked(t, raw, locked)
     deferred_profile = center.site_profile(d["template"]) if site_output else None
     if site_output and deferred_profile.get("format",1) != 2 and not public_routes:
@@ -811,7 +841,8 @@ def _build(d, originals, preview=False):
             raise InputError(str(e)) from e
     elif not site_output and d.get("template","default") not in template_paths:
         raw = center.rule_output(t, raw, center.resolve(d["template"], "template", True))
-    written, actual_auth = count_output(t, raw)
+    trial_protocols = Counter() if protocols is not None else None
+    written, actual_auth = count_output(t, raw, trial_protocols)
     if written < total: raise _PartialExport(params, parts, total, written)
     check(Counter(row[:3] for row in actual_auth) == Counter(row[:3] for row in auth), "转换后的 Hysteria2 认证与来源不一致，已停止交付。")
     check(Counter(actual_auth) == Counter(auth), "所选格式未完整保留 Hysteria2 跳跃端口，请更换目标格式。")
@@ -843,6 +874,7 @@ def _build(d, originals, preview=False):
                 raw = site_profiles.render(deferred_profile,raw,**({"client":t, **({"unlock_routes":True} if d.get("private_routes") else {})} if public_routes else {}))
         except ValueError as e:
             raise InputError(str(e)) from e
+    if protocols is not None: protocols.update(trial_protocols)
     if preview: return raw, written, preview_rows
     return raw, written
 
@@ -940,6 +972,18 @@ def create():
     skips = Counter()
     def skip_fields():
         return {"skipped_count":sum(skips.values()), "skip_reasons":dict(skips)} if skips else {}
+    mode = "node_list" if d["list"] else ("config" if d["target"] in template_targets else "subscription")
+    output_fields = {"output_mode": mode}
+    if mode == "config":
+        ref = d.get("template","default")
+        if entry:
+            output_fields["template_title"] = entry["title"]
+        elif ref in template_paths:
+            output_fields["template_title"] = next(row["label"] for row in templates if row["id"] == ref)
+        else:
+            with center.db() as conn:
+                row = conn.execute("SELECT title FROM versions WHERE id=? AND version=?", ref.split("@")).fetchone()
+                if row: output_fields["template_title"] = row[0]
     if action == "preview_sources":
         originals = materialize(d) if originals is None else originals
         _, count, rows = build(d, originals, preview=True, skips=skips)
@@ -947,9 +991,11 @@ def create():
         response = jsonify(snapshot=token, expires_at=expires, count=count, target=d["target"], rows=rows, final=True, **skip_fields())
         response.set_cookie("omnisub_preview", owner, secure=True, httponly=True, samesite="Strict", max_age=300)
         return response
-    first_raw, count = build(d, originals, skips=skips)
+    protocols = Counter() if action == "diagnose" else None
+    first_raw, count = build(d, originals, skips=skips, protocols=protocols)
     if action == "diagnose":
-        return jsonify(status="ok", count=count, target=d["target"], **skip_fields(),
+        return jsonify(status="ok", count=count, target=d["target"], **skip_fields(), **output_fields,
+                       **({"by_protocol":dict(protocols)} if protocols and sum(protocols.values()) == count else {}),
                        **({"ver": d["ver"]} if "ver" in d else {}))
     if originals is not None:
         initial, _ = snapshots.put("export", d, [base64.b64encode(first_raw).decode()])
@@ -962,7 +1008,7 @@ def create():
     if template_epoch: d["template_epoch"] = template_epoch
     token=link_seal().encrypt(json.dumps(d,ensure_ascii=False,separators=(",",":")).encode()).decode()
     check(len(token)<6500,"更新地址过长，请改用原订阅网址。")
-    return jsonify(path="/s/"+token,count=count, **skip_fields())
+    return jsonify(path="/s/"+token,count=count, **skip_fields(), **output_fields)
 
 
 @app.get("/s/<token>")
@@ -979,7 +1025,7 @@ def feed(token):
         except (InvalidToken,ValueError):return jsonify(error="更新地址无效。"),404
     else:
         q=request.args
-        check(set(q)<={"url","target","list","ver"} and all(len(q.getlist(k))==1 for k in q) and q.get("list","false") in {"true","false"}, "转换参数无效。")
+        check(set(q)<={"url","target","list","ver","download"} and q.get("download","0") in {"0","1"} and all(len(q.getlist(k))==1 for k in q) and q.get("list","false") in {"true","false"}, "转换参数无效。")
         d=recipe({"sources":q.get("url","").replace("|","\n"),"target":q.get("target"),"list":q.get("list")=="true",**({"ver":q["ver"]} if "ver" in q else {})})
     if d.get("private_routes") or (d.get("template", "").startswith("site-") and center.site_profile(d["template"]).get("locked")):
         check(token and center.pin() and isinstance(template_epoch,str), "受限模板链接未授权或已失效。")
@@ -995,6 +1041,8 @@ def feed(token):
            else "conf" if t in ini_sections else "txt")
     filename = d.get("options", {}).get("filename", "omnisub-"+d["target"]).strip()
     if not filename.lower().endswith("."+ext): filename += "."+ext
-    disposition = (f'attachment; filename*=UTF-8\'\'{quote(filename, safe="")}' if "filename" in d.get("options", {})
-                   else f'attachment; filename="omnisub-{d["target"]}.{ext}"')
+    delivery = "attachment" if request.args.getlist("download") == ["1"] else "inline"
+    disposition = f'{delivery}; filename="omnisub-{t}.{ext}"'
+    if "filename" in d.get("options", {}):
+        disposition += "; filename*=UTF-8''" + quote(filename, safe="")
     return Response(raw,content_type="text/plain; charset=utf-8",headers={"Content-Disposition": disposition})

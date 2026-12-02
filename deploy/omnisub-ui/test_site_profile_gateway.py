@@ -77,7 +77,7 @@ class SiteProfileGatewayTest(unittest.TestCase):
         self.assertNotIn('config', selected)
 
     def issue(self, **extra):
-        r = self.post('/api/links', dict(target='clash', sources='synthetic-source', **extra))
+        r = self.post('/api/links', {'target':'clash','sources':'synthetic-source',**extra})
         self.assertEqual(r.status_code, 200, r.json)
         decoded = json.loads(gateway.link_seal().decrypt(r.json['path'].split('/s/', 1)[1].encode()))
         return r.json['path'], decoded
@@ -88,6 +88,37 @@ class SiteProfileGatewayTest(unittest.TestCase):
         doc = yaml.safe_load(r.data)
         self.assertEqual(doc['proxies'], self.nodes)
         return doc
+
+    def test_browser_text_and_explicit_download_deliver_same_configuration(self):
+        path, _ = self.issue(options={'filename':'我的节点'})
+        for path in (path, '/sub?url=synthetic-source&target=clash'):
+            sep = '&' if '?' in path else '?'
+            inline, download = self.get(path), self.get(path+sep+'download=1')
+            self.assertEqual((inline.status_code,download.status_code),(200,200))
+            self.assertEqual(inline.data, download.data)
+            self.assertEqual(inline.data, self.raw)
+            for response, mode in ((inline,'inline'),(download,'attachment')):
+                self.assertEqual(response.mimetype,'text/plain')
+                self.assertEqual(response.headers['X-Content-Type-Options'],'nosniff')
+                self.assertEqual(response.headers['Cache-Control'],'no-store')
+                self.assertTrue(response.headers['Content-Disposition'].startswith(mode+';'))
+                if sep=='?':
+                    self.assertIn("filename*=UTF-8''%E6%88%91%E7%9A%84",response.headers['Content-Disposition'])
+
+    def test_stash_node_only_strips_engine_skeleton_and_diagnosis_reflects_actual_output(self):
+        path,_=self.issue(target='stash',list=True)
+        self.assertEqual(yaml.safe_load(self.get(path).data), {'proxies':self.nodes})
+        report=self.post('/api/links',dict(target='stash',sources='synthetic-source',list=True,action='diagnose')).json
+        self.assertEqual((report['output_mode'],report['by_protocol']),('node_list',{'ss':1}))
+        self.assertNotIn('template_title',report)
+        self.login()
+        ref=self.store('完整配置','REJECT')
+        for action in ('diagnose','convert'):
+            reply=self.post('/api/links',dict(target='stash',sources='synthetic-source',template=ref,action=action))
+            self.assertEqual(reply.status_code,200,reply.json)
+            self.assertEqual((reply.json['output_mode'],reply.json['template_title']),('config','完整配置'))
+            if action=='convert':
+                self.assertIn('DOMAIN-SUFFIX,example.org,REJECT',self.feed(reply.json['path'])['rules'])
 
     def test_admin_switch_pins_issued_version_and_preserves_old_tokens(self):
         self.login()

@@ -1,6 +1,6 @@
 # OmniSubUI 和公网网关
 
-OmniSub 通过 `OmniSubUI` Git 子模块固定前端提交。前端托管版本使用现有网关的 `POST /api/links`、`GET /s/<token>`。网关继续通过内部网络向 `engine:25500` 转换订阅。托管和直连共用原版表单。托管首页通过 `GET /healthz?capabilities=1` 获取目标和参数；诊断使用 `POST /api/links` 的 `action: "diagnose"`，只返回校验状态、目标和节点数。普通静态前端构建和直连后端配置见 [OmniSubUI README](../../OmniSubUI/README.md)。
+OmniSub 通过 `OmniSubUI` Git 子模块固定前端提交。前端托管版本使用现有网关的 `POST /api/links`、`GET /s/<token>`。网关继续通过内部网络向 `engine:25500` 转换订阅。托管和直连共用原版表单。托管首页通过 `GET /healthz?capabilities=1` 获取目标和参数；诊断使用 `POST /api/links` 的 `action: "diagnose"`，按实际导出返回目标、模板、输出方式、可用节点数、可核对的协议分布及跳过原因。订阅链接在浏览器中直接显示原文；同一链接追加 `?download=1` 保存文件。两种方式交付相同格式。普通静态前端构建和直连后端配置见 [OmniSubUI README](../../OmniSubUI/README.md)。
 
 ## 构建
 
@@ -28,7 +28,7 @@ Hysteria2 节点如果只在 YAML 的 `ports` 中给出跳跃端口，网关用�
 | 节点名称 | 添加或移除 Emoji、排序、追加节点类型；不设置时保留原有默认行为。 |
 | 筛选与改名 | 按原名称包含或排除关键词（不区分大小写），再按地区和编号、指定原文或正则批量改名。默认不改名。 |
 | 传输与 TLS | UDP、TCP Fast Open、跳过证书验证和 TLS 1.3 按目标分别开放。实际效果也取决于节点协议。 |
-| 文件与路由 | 自定下载文件名；完整配置可选本站默认、全部直连、局域网直连（其余走代理）。YAML 还可只导出节点列表。 |
+| 文件与路由 | 自定下载文件名；完整配置可选本站默认、全部直连、局域网直连（其余走代理）。YAML 默认输出完整配置，也可显式选择仅节点。名称任意位置含 `🔒` 的节点保留完整原名，仍可按原名筛选。 |
 
 检查与生成沿用同一套节点筛选。Stash 遇到单节点明确要求关闭 UDP 的 VLESS，或指定 TLS 客户端指纹的 VMess，会跳过该节点；不会修改其他节点的 UDP 或 TLS 设置。依据是 [Stash 的协议说明](https://stash.wiki/en/proxy-protocols/proxy-types)：VLESS 的 UDP 编码选项并非禁用开关，VMess 部分也没有约定客户端指纹。生成后可展开查看跳过原因；若没有可用节点，不发放空链接。
 
