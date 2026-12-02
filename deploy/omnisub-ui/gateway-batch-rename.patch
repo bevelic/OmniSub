@@ -1,0 +1,152 @@
+--- a/app.py
++++ b/app.py
+@@ -8,6 +8,7 @@
+ import re
+ import socket
+ import ssl
++from rename_rules import NameRule, NameBatch, RenameError, rename_names
+ from collections import Counter
+ from pathlib import Path
+ from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit
+@@ -31,9 +32,9 @@
+ surge_versions = ("2", "3", "4", "5", "6")
+ boolean_options = {"sort", "append_type", "emoji", "add_emoji", "remove_emoji",
+                    "tfo", "udp", "scv", "tls13"}
+-text_options = {"include", "exclude", "filename", "rename"}
++text_options = {"include", "exclude", "filename", "rename", "rename_rule"}
+ # UI and request validation share this capability map; unsupported controls are hidden.
+-node_options = {"sort", "append_type", "emoji", "add_emoji", "remove_emoji", "include", "exclude", "filename", "rename"}
++node_options = {"sort", "append_type", "emoji", "add_emoji", "remove_emoji", "include", "exclude", "filename", "rename", "rename_rule"}
+ option_targets = {
+     **{key: sorted(targets) for key in node_options},
+     "udp": ["clash", "clashr", "stash", "surge", "loon", "surfboard", "quanx", "singbox"],
+@@ -109,6 +110,10 @@
+           "含有不支持的可选参数。")
+     for key, value in opts.items():
+         check(t in option_targets[key], "所选客户端不支持该可选参数。")
++        if key == "rename_rule":
++            try: NameRule(value)
++            except RenameError as error: raise InputError(str(error))
++            continue
+         if key in boolean_options:
+             check(type(value) is bool, "开关必须为布尔值。")
+         else:
+@@ -123,6 +128,7 @@
+             if key == "filename":
+                 check(re.fullmatch(r"[\w .()-]{1,100}", value) is not None
+                       and bool(value.strip()) and value.strip() not in {".", ".."}, "文件名含有不支持的字符。")
++    check(not ("rename" in opts and "rename_rule" in opts), "请选择一种重命名方式。")
+     check(not ("emoji" in opts and ({"add_emoji", "remove_emoji"} & opts.keys())),
+           "Emoji 总开关不能与添加、移除选项同时使用。")
+     template = obj.get("template", "default")
+@@ -134,13 +140,21 @@
+             **({"template": template} if template != "default" else {})}
+ 
+ 
+-def inspect_sources(src, options=None):
++def inspect_sources(src, options=None, output_target=None):
+     options = options or {}
+     def selected(name):
+         name = str(name).casefold()
+         return (not options.get("include") or options["include"].casefold() in name) and (not options.get("exclude") or options["exclude"].casefold() not in name)
+     parts, count, pins, auth = [], 0, False, []
+     volume = 0
++    rule = options.get("rename_rule")
++    compiled_rule = NameBatch(rule) if rule else None
++    def rename(name):
++        if not compiled_rule: return name
++        after = compiled_rule.add(name)["after"]
++        if after != name and output_target in ini_sections and any(c in after for c in ",=[];#"):
++            raise InputError("此客户端的节点名称不能包含逗号、等号、方括号或注释分隔符，请调整重命名规则。")
++        return after
+     def add(text, root=False):
+         nonlocal count, pins, volume
+         volume += len(text.encode())
+@@ -167,27 +181,56 @@
+                     check(isinstance(pw,str) and pw and pw==n.get("password",pw),"Hysteria2 的认证字段为空或不一致。")
+                     n.update(auth=pw,password=pw)
+                     auth.append((str(n["server"]).lower(),int(n["port"]),pw))
++            if compiled_rule:
++                for node in rows: node["name"] = rename(node["name"])
+             count+=len(rows)
+             parts.append("data:text/plain;base64,"+base64.b64encode(yaml.safe_dump({"proxies":rows},allow_unicode=True).encode()).decode())
+             return
+         for line in lines:
+-            check("|" not in line, "每个来源请单独写一行。")
++            check("|" not in line.partition("#")[0], "每个来源请单独写一行。")
+             p=urlsplit(line)
++            if "|" in p.fragment:
++                line = line.partition("#")[0] + "#" + quote(unquote(p.fragment), safe="")
+             if p.scheme=="https" and root:
+                 add(remote(line)); continue
+             check(p.scheme in schemes and len(line)<=16384,"存在不支持的来源或嵌套网址。")
+             name = unquote(p.fragment)
++            can_rename = bool(name)
+             if p.scheme == "vmess":
+-                try: name = json.loads(b64(p.netloc + p.path)).get("ps", name)
++                can_rename = False
++                try:
++                    doc = json.loads(b64(p.netloc + p.path))
++                    if isinstance(doc, dict) and isinstance(doc.get("ps"), str):
++                        name = doc["ps"]
++                        can_rename = bool(name)
+                 except (ValueError, UnicodeError): pass
+             if p.scheme == "ssr":
++                can_rename = False
+                 try:
+                     decoded = b64(p.netloc + p.path).decode()
+                     query = decoded.partition("/?")[2]
+                     remarks = dict(parse_qsl(query)).get("remarks")
+-                    if remarks: name = b64(remarks).decode()
++                    if remarks:
++                        name = b64(remarks).decode()
++                        can_rename = bool(name)
+                 except (ValueError, UnicodeError): pass
+             if not selected(name): continue
++            changed = rename(name) if compiled_rule and can_rename else name
++            if changed != name:
++                if p.scheme == "vmess":
++                    doc = json.loads(b64(p.netloc+p.path))
++                    doc["ps"] = changed
++                    line = "vmess://"+base64.b64encode(json.dumps(doc,ensure_ascii=False,separators=(",",":")).encode()).decode()
++                elif p.scheme == "ssr":
++                    decoded = b64(p.netloc+p.path).decode()
++                    server, sep, query = decoded.partition("/?")
++                    fields = parse_qsl(query, keep_blank_values=True)
++                    encoded_name = base64.urlsafe_b64encode(changed.encode()).decode().rstrip("=")
++                    fields = [(key,value) for key,value in fields if key!="remarks"]+[("remarks",encoded_name)]
++                    line = "ssr://"+base64.urlsafe_b64encode((server+"/?"+urlencode(fields)).encode()).decode().rstrip("=")
++                else:
++                    line = line.partition("#")[0]+"#"+quote(changed,safe="")
++
+             pins |= any(k.lower() in ("pinsha256","fingerprint","server-cert-fingerprint") for k,_ in parse_qsl(p.query))
+             if p.scheme in ("hy2","hysteria2"):
+                 secret=unquote(p.netloc.rpartition("@")[0])
+@@ -330,7 +373,7 @@
+ 
+ 
+ def build(d):
+-    parts, total, auth = inspect_sources(d["sources"], d.get("options"))
++    parts, total, auth = inspect_sources(d["sources"], d.get("options"), d["target"])
+     t = d["target"]
+     params = {"target": t, "url": "|".join(parts), "config": template_paths[d.get("template", "default")],
+               "expand": "true", "insert": "false", "upload": "false",
+@@ -389,7 +432,7 @@
+ def failed(e):
+     from werkzeug.exceptions import HTTPException
+     if isinstance(e,HTTPException):return jsonify(error=e.name),e.code
+-    return jsonify(error=str(e) if isinstance(e,InputError) else "读取来源或转换失败，请检查来源后重试。"),422
++    return jsonify(error=str(e) if isinstance(e,(InputError,RenameError)) else "读取来源或转换失败，请检查来源后重试。"),422
+ 
+ 
+ @app.after_request
+@@ -442,6 +485,9 @@
+     payload = request.get_json()
+     check(isinstance(payload, dict), "转换参数无效。")
+     action = payload.pop("action", "convert")
++    if action == "preview_rename":
++        check(set(payload) == {"rule", "names"}, "预览参数无效。")
++        return jsonify(rows=rename_names(payload["rule"], payload["names"]))
+     check(action in ("convert", "diagnose"), "转换操作无效。")
+     d = recipe(payload)
+     _, count = build(d)
