@@ -21,6 +21,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 import rules_center as center
+import site_profiles
 
 app = Flask(__name__, static_folder=None)
 app.register_blueprint(center.bp)
@@ -53,7 +54,7 @@ option_targets = {
 }
 template_targets = sorted(yaml_targets | ini_sections.keys() | {"singbox"})
 templates = [
-    {"id": "default", "label": "本站默认规则", "targets": template_targets},
+    {"id": "default", "label": "基础代理规则", "targets": template_targets},
     {"id": "direct", "label": "全部直连", "targets": template_targets},
     {"id": "lan", "label": "局域网直连，其余代理", "targets": template_targets},
 ]
@@ -170,9 +171,11 @@ def recipe(obj, archived=False):
           "Emoji 总开关不能与添加、移除选项同时使用。")
     template = obj.get("template", "default")
     check(isinstance(template, str), "分流模板无效。")
-    custom = template not in template_paths
+    site = template.startswith('site-')
+    custom = not site and template not in template_paths
     if custom: center.resolve(template, "template", archived)
-    check(template == "default" or (t in (center.TARGETS if custom else template_targets) and not obj.get("list")),
+    supported = center.site_profile(template)['targets'] if site else (center.TARGETS if custom else template_targets)
+    check(template == "default" or (t in supported and not obj.get("list")),
           "所选模板不适用于当前客户端或节点列表。")
     return {"target": t, "sources": src.strip(), "list": obj.get("list", False),
             **({"ver": str(obj.get("ver", "6"))} if t == "surge" else {}),
@@ -546,12 +549,12 @@ def build(d, originals=None, preview=False):
     if d.get("options", {}).get("rename"):
         old, new = d["options"]["rename"].split("@")
         params["rename"] = re.escape(old) + "@" + new
-    if d["list"]:
+    if d["list"] or d.get("template","").startswith("site-"):
         params["list"] = "true"
     if t == "surge":
         params["ver"] = d["ver"]
     raw = request_engine(params)
-    if t in {"clash", "clashr"} and not d["list"] and any(part.startswith("data:") for part in parts):
+    if t in {"clash", "clashr"} and "list" not in params and any(part.startswith("data:") for part in parts):
         raw = inline_clash_subscriptions(raw, params, parts)
     # The engine has different option overlay paths for URI and synthetic YAML inputs.
     # Materialized Mihomo nodes are local output, so apply only explicitly requested
@@ -582,7 +585,12 @@ def build(d, originals=None, preview=False):
         check(len(raw) <= 3_000_000, "转换结果过大。")
     if t == "surge":
         raw = b"\n".join(line for line in raw.split(b"\n") if not line.startswith(b"#!MANAGED-CONFIG"))
-    if d.get("template","default") not in template_paths:
+    if d.get("template","").startswith("site-"):
+        try:
+            raw = site_profiles.render(center.site_profile(d["template"]),raw)
+        except ValueError as e:
+            raise InputError(str(e)) from e
+    elif d.get("template","default") not in template_paths:
         raw = center.rule_output(t, raw, center.resolve(d["template"], "template", True))
     written, actual_auth = count_output(t, raw)
     check(Counter(row[:3] for row in actual_auth) == Counter(row[:3] for row in auth), "转换后的 Hysteria2 认证与来源不一致，已停止交付。")
@@ -679,6 +687,8 @@ def create():
     check(action in ("convert", "diagnose", "preview_sources"), "转换操作无效。")
     snapshot = payload.pop("snapshot", None)
     check(snapshot is None or isinstance(snapshot, str), "预览标识无效。")
+    if "template" not in payload and payload.get("target") in template_targets and not payload.get("list"):
+        payload["template"] = center.preferred_template(payload["target"])
     d = recipe(payload)
     check(os.getenv("OMNISUB_SMART_ENABLED","1")=="1" or d.get("options",{}).get("rename_rule",{}).get("mode")!="smart","本站已暂停新建智能改名。")
     check(action!="preview_sources" or os.getenv("OMNISUB_PREVIEW_ENABLED","1")=="1", "本站已暂停新的整批预览。")

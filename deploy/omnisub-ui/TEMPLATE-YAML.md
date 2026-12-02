@@ -28,3 +28,7 @@ custom:
 内置 default、direct 和 lan 均提供等价 YAML。转换引擎使用区分大小写的 `Proxy` 策略组。验证模板时，可以对照仓库的 `engine/templates/public-direct.ini` 和 `public-lan.ini`，以及当前站点部署的默认规则。
 
 可运行 `python -m unittest discover -s deploy/omnisub-ui -p test_rules_center.py` 检查草稿、历史、旧 JSON、试匹配、格式校验与内置规则。
+
+完整的 Mihomo 成品配置与 `custom:` 编辑器格式不同。含策略组或外部域名规则集的部署模板走只读配置目录；规则中心可查看有序规则和设为默认，不会把完整配置降级为只含单条规则的可编辑副本。
+
+目录中文件名为 `site-<文件 SHA256 前 24 位小写十六进制>.json`。格式 1 的四个字段为 `format: 1`、`title`、`targets`（clash / stash）和 `config`（已审查的输出配置）。策略组通过 `use: [input]` 引用本次转换的节点；禁止嵌入固定节点、上游订阅地址或设备管理配置。新版本用新文件名，保留已有文件。更新后用合成来源检查最终 YAML 的策略组及规则，再切换默认。

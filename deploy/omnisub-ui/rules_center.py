@@ -12,6 +12,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 import yaml
+import site_profiles as profiles
 from flask import Blueprint, jsonify, request
 
 bp = Blueprint("rules_center", __name__)
@@ -21,7 +22,7 @@ ACTIONS = ("DIRECT", "PROXY", "REJECT")
 KINDS = ("template", "rename")
 LAN = ["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","::1/128","fc00::/7","fe80::/10"]
 BUILTINS = {
-    "default": ("template","本站默认规则",{"rules":[],"fallback":"PROXY"}),
+    "default": ("template","基础代理规则",{"rules":[],"fallback":"PROXY"}),
     "direct": ("template","全部直连",{"rules":[],"fallback":"DIRECT"}),
     "lan": ("template","局域网直连，其余代理",{"rules":[{"type":"IP-CIDR6" if ":" in n else "IP-CIDR","value":n,"action":"DIRECT"} for n in LAN],"fallback":"PROXY"}),
     "smart": ("rename","中文地区与编号",{"mode":"smart","version":"smart-v1","keep_words":[],"keep_multiplier":False}),
@@ -276,7 +277,37 @@ def built(c,key):
     k,t,b=BUILTINS[key];d=c.execute('SELECT id FROM defaults WHERE kind=?',(k,)).fetchone()
     return dict(id=key,kind=k,title=t,body=b,builtin=True,is_default=key==(d[0] if d else 'default'),version=1,revision=0,deleted=False,targets=TARGETS if k=='template' else [],history=[],draft=None)
 
+def site_profile(key):
+    try:
+        return profiles.load(key)
+    except ValueError as error:
+        raise RuleError(str(error)) from error
+
+def preferred_template(target):
+    """Resolve the current default once, when issuing a new subscription."""
+    with db() as c:
+        row=c.execute("SELECT id FROM defaults WHERE kind='template'").fetchone()
+        key=row[0] if row else 'default'
+        if key.startswith('site-'):
+            return key if target in site_profile(key)['targets'] else 'default'
+        if key in BUILTINS or target not in TARGETS:
+            return key if key in BUILTINS else 'default'
+        rule=item(c,key)
+        return f"{key}@{rule['version']}"
+
+def site_item(c,key,private):
+    profile=site_profile(key)
+    row=c.execute("SELECT id FROM defaults WHERE kind='template'").fetchone()
+    result=dict(id=key,kind='template',title=profile['title'],targets=profile['targets'],
+                display_rules=profiles.summarize(profile),site_profile=True,builtin=True,
+                is_default=bool(row and row[0]==key),version=1,body=None)
+    if private:
+        result.update(revision=0,deleted=False,history=[],draft=None)
+    return result
+
 def item(c,key,private=False,detail=False):
+    if key.startswith('site-'):
+        return site_item(c,key,private)
     if key in BUILTINS:
         result=built(c,key)
         if not private:
@@ -292,7 +323,7 @@ def item(c,key,private=False,detail=False):
     return add_template_yaml(o,c) if private else o
 
 def list_items(c,private=False):
-    keys=list(BUILTINS)+[r[0] for r in c.execute('SELECT id FROM items'+('' if private else ' WHERE deleted=0 AND version>0')+' ORDER BY rowid')]
+    keys=list(BUILTINS)+[r['id'] for r in profiles.catalog()]+[r[0] for r in c.execute('SELECT id FROM items'+('' if private else ' WHERE deleted=0 AND version>0')+' ORDER BY rowid')]
     return [item(c,i,private) for i in keys]
 
 @bp.get('/api/rules')
@@ -319,6 +350,15 @@ def change(key=None):
         admin(c,True)
         require(isinstance(data,dict),'缺少规则内容。')
         action=data.get('action')
+        if key in ('default','direct','lan') and action=='default':
+            require(type(data.get('revision')) is int and data['revision']==0,'模板版本无效。')
+            c.execute("INSERT OR REPLACE INTO defaults VALUES ('template',?)",(key,))
+            return jsonify(item=item(c,key,True,True))
+        if key and key.startswith('site-'):
+            site_profile(key)
+            require(action=='default' and type(data.get('revision')) is int and data['revision']==0,'部署提供的模板只能设为默认。')
+            c.execute("INSERT OR REPLACE INTO defaults VALUES ('template',?)",(key,))
+            return jsonify(item=site_item(c,key,True))
         if key is None:
             k=data.get('kind')
             require(k in KINDS and action in ('draft','publish'),'新规则参数无效。')

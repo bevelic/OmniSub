@@ -202,7 +202,10 @@ def render(profile, raw):
     node_names = []
     for node in nodes:
         require(isinstance(node, dict) and isinstance(node.get('type'), str), '转换节点格式无效。')
-        node_names.append(name(node.get('name')))
+        label = node.get('name')
+        require(isinstance(label,str) and bool(label.strip()) and len(label)<=512
+                and not any(ord(ch)<32 or ord(ch)==127 for ch in label), '转换节点名称无效。')
+        node_names.append(label)
     require(len(node_names) == len(set(node_names)) and not {'DIRECT', 'REJECT'} & set(node_names), '转换节点名称存在冲突。')
     cfg = copy.deepcopy(profile['config'])
     used = set(node_names) | {g['name'] for g in cfg['proxy-groups']} | {'DIRECT', 'REJECT'}
