@@ -13,6 +13,7 @@ from pathlib import Path
 
 import yaml
 import site_profiles as profiles
+import site_rule_overrides as site_rules
 from flask import Blueprint, jsonify, request
 
 bp = Blueprint("rules_center", __name__)
@@ -294,9 +295,9 @@ def built(c,key):
 
 def site_profile(key):
     try:
-        return profiles.load(key)
+        return site_rules.resolve(key,profiles.load)
     except ValueError as error:
-        raise RuleError(str(error)) from error
+        raise RuleError(str(error),getattr(error,"status",422)) from error
 
 def preferred_template(target):
     """Resolve the current default once, when issuing a new subscription."""
@@ -305,13 +306,13 @@ def preferred_template(target):
         key=row[0] if row else 'default'
         if key.startswith('site-'):
             profile=site_profile(key)
-            return key if not profile.get('locked',False) and target in profile['targets'] else 'default'
+            return site_rules.state(key,profile)['ref'] if not profile.get('locked',False) and target in profile['targets'] else 'default'
         if key in BUILTINS or target not in TARGETS:
             return key if key in BUILTINS else 'default'
         rule=item(c,key)
         return f"{key}@{rule['version']}"
 
-def site_item(c,key,private):
+def site_item(c,key,private,detail=False):
     profile=site_profile(key)
     row=c.execute("SELECT id FROM defaults WHERE kind='template'").fetchone()
     result=dict(id=key,kind='template',title=profile['title'],targets=profile['targets'],
@@ -322,11 +323,14 @@ def site_item(c,key,private):
         result['route_unlock']=True
     if private:
         result.update(revision=0,deleted=False,history=[],draft=None)
+    result.update(site_rules.state(key,profile,private and detail))
+    if result['version'] and (private or not profile.get('locked')):
+        result['display_rules']=profiles.summarize(site_rules.resolve(result['ref'],lambda _:profile))
     return result
 
 def item(c,key,private=False,detail=False):
     if key.startswith('site-'):
-        return site_item(c,key,private)
+        return site_item(c,key,private,detail)
     if key in BUILTINS:
         result=built(c,key)
         if not private:
@@ -376,10 +380,18 @@ def change(key=None):
             c.execute("INSERT OR REPLACE INTO defaults VALUES ('template',?)",(key,))
             return jsonify(item=item(c,key,True,True))
         if key and key.startswith('site-'):
-            require(not site_profile(key).get('locked'), '受限模板不能设为匿名默认。')
-            require(action=='default' and type(data.get('revision')) is int and data['revision']==0,'部署提供的模板只能设为默认。')
-            c.execute("INSERT OR REPLACE INTO defaults VALUES ('template',?)",(key,))
-            return jsonify(item=site_item(c,key,True))
+            try:base,version=site_rules.split(key)
+            except site_rules.OverlayError as error:raise RuleError(str(error),error.status) from error
+            require(version is None,'请使用模板身份编辑业务规则。')
+            profile=site_profile(base)
+            if action=='default':
+                require(not profile.get('locked'), '受限模板不能设为匿名默认。')
+                require(type(data.get('revision')) is int and data['revision']==site_rules.state(base,profile)['revision'],'其他窗口已修改，请重新加载后再保存。',409)
+                c.execute("INSERT OR REPLACE INTO defaults VALUES ('template',?)",(base,))
+            else:
+                try:site_rules.publish(base,profile,data.get('revision'),data.get('template_yaml'),action,TemplateLoader,profiles.validate)
+                except site_rules.OverlayError as error:raise RuleError(str(error),error.status) from error
+            return jsonify(item=site_item(c,base,True,True))
         if key is None:
             k=data.get('kind')
             require(k in KINDS and action in ('draft','publish'),'新规则参数无效。')
