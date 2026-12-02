@@ -70,3 +70,41 @@ class RulesCenterTest(unittest.TestCase):
         doc={'mode':'smart','version':'smart-v1','keep_words':['AI'],'keep_multiplier':True}
         x=self.post('/api/admin/rules',{'kind':'rename','action':'publish','title':'X','body':doc}).json['item']
         self.assertEqual(rc.resolve(x['id']+'@1','rename'),doc)
+
+class TemplateYamlTest(RulesCenterTest):
+    def test_yaml_roundtrip_sources_and_old_versions(self):
+        self.login()
+        source='# handwritten comment\n'+rc.template_yaml(self.b)
+        p='/api/admin/rules'
+        item=self.post(p,dict(kind='template',action='publish',title='YAML',template_yaml=source)).json['item']
+        key=item['id'];p+='/'+key
+        self.assertEqual(item['template_yaml'],source)
+        self.assertEqual(rc.resolve(key+'@1','template'),self.b)
+        draft='# draft\n'+source
+        item=self.post(p,dict(action='draft',revision=1,title='Draft',template_yaml=draft)).json['item']
+        self.assertEqual(item['template_yaml'],source)
+        self.assertEqual(item['draft']['template_yaml'],draft)
+        self.assertEqual(self.post('/api/admin/test',{'template_yaml':source,'input':'example.com'}).json['action'],'DIRECT')
+        item=self.post(p,dict(action='publish',revision=2,title='Legacy JSON',body=self.b)).json['item']
+        self.assertEqual(item['version'],2)
+        self.assertEqual(item['history'][1]['template_yaml'],source)
+        self.assertEqual(rc.parse_template_yaml(item['template_yaml']),self.b)
+        self.assertEqual(rc.resolve(key+'@1','template'),rc.resolve(key+'@2','template'))
+        for key in ('default','direct','lan'):
+            item=self.get('/api/admin/rules/'+key).json['item']
+            self.assertEqual(rc.parse_template_yaml(item['template_yaml']),item['body'])
+            doc=rc.yaml.safe_load(item['template_yaml'])['custom']
+            self.assertEqual(doc['proxy_groups'][0]['name'],'Proxy')
+            self.assertEqual(doc['rulesets'][-1],dict(rule='FINAL',group='DIRECT' if key=='direct' else 'Proxy'))
+        self.assertNotIn('template_yaml',self.get('/api/rules').get_data(as_text=True))
+
+    def test_inline_ipv6_final_and_rejections(self):
+        body=dict(rules=[dict(type='IP-CIDR6',value='fc00::/7',action='DIRECT')],fallback='REJECT')
+        text=rc.template_yaml(body)
+        self.assertEqual(rc.parse_template_yaml(text),body)
+        self.assertEqual(rc.parse_template_yaml(text.replace('name: Proxy','name: PROXY')),body)
+        self.assertEqual(rc.parse_template_yaml(text.replace('FINAL','MATCH')),body)
+        bad=[text.replace('group: DIRECT','group: Unknown'),text.replace('rule: FINAL','rule: FINAL,REJECT'),text.replace('rule: IP-CIDR6,fc00::/7,no-resolve','ruleset: https://example.com/rules'),text.replace('overwrite_original_rules: true','overwrite_original_rules: false'),text.replace('rulesets:', 'import: file.txt\n  rulesets:'),'rules: []',text+'custom: {}\n',text.replace('group: REJECT','group: [REJECT]'),text.replace('rulesets:','rulesets: &r\n  other: *r\n  unused:')]
+        bad.extend(['custom: '+('['*50)+(']'*50), 'custom: [abc'])
+        for source in bad:
+            with self.subTest(source=source), self.assertRaises(rc.RuleError):rc.parse_template_yaml(source)

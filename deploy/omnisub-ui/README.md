@@ -63,3 +63,5 @@ python3 deploy/omnisub-ui/batch-rename-check.py https://sub.example.com/
 - `/rules` 可查看、编辑、测试、新建、保存草稿、发布、删除和恢复。内置条目复制后修改；发布产生不可变版本。自定义模板首版支持 Mihomo/ClashR/Stash、Surge/Surfboard/Loon 和 sing-box；编辑器指明的协议与匹配类型可直接导出，其他客户端保留已有能力。旧订阅不会跟随新默认值或模板版本。未配置共享重命名默认项时首页不自动改名。
 - 全批预览抓取实际来源并验证导出，最多 512 节点。智能规则的自动编号、倍率、保留词和短时快照见 [智能改名与预览](SMART-NAMES.md)。地区不明时保留原名。名称中的解锁标签不代表已测试服务可用性。
 - HTTP 与客户端回归见上面的 smoke 和矩阵脚本；后端回归：`python -B -m unittest discover -s deploy/omnisub-ui -p 'test_*.py'`。回滚时保留能读取已发新格式链接的版本、卷与密钥；先关闭新的管理写入，可将首页切回旧 UI，不能直接用只识别旧 token 的旧镜像覆盖读取路径。
+
+规则中心的模板语法、兼容范围和版本保存方式见[外部模板 YAML](TEMPLATE-YAML.md)。

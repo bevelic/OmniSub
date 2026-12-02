@@ -45,6 +45,7 @@ def schema(con):
     con.executescript("""
 CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY,kind TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 0,deleted INTEGER NOT NULL DEFAULT 0,draft TEXT);
 CREATE TABLE IF NOT EXISTS versions(id TEXT NOT NULL,version INTEGER NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(id,version));
+CREATE TABLE IF NOT EXISTS template_sources(id TEXT NOT NULL,version INTEGER NOT NULL,source TEXT NOT NULL,PRIMARY KEY(id,version));
 CREATE TABLE IF NOT EXISTS defaults(kind TEXT PRIMARY KEY,id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS auth(token TEXT PRIMARY KEY,csrf TEXT NOT NULL,issued INTEGER NOT NULL,seen INTEGER NOT NULL,epoch TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS attempts(peer TEXT NOT NULL,at INTEGER NOT NULL);
@@ -192,6 +193,85 @@ def validate(kind,body):
         accepted.append({'type':t,'value':v,'action':r['action']})
     return {'rules':accepted,'fallback':body['fallback']}
 
+
+# A deliberately bounded subset of loadExternalYAML/readRuleset. No resource
+# fetching or execution is involved; published JSON remains the storage format.
+TEMPLATE_GROUPS = [{'name':'Proxy','type':'select','rule':['.*','[]DIRECT']}]
+
+class TemplateLoader(yaml.SafeLoader):
+    depth = 0
+
+    def compose_node(self, parent, index):
+        require(not self.check_event(yaml.AliasEvent), '模板不支持 YAML 别名。')
+        require(self.depth < 16, '模板 YAML 嵌套过深。')
+        self.depth += 1
+        try:
+            return super().compose_node(parent, index)
+        finally:
+            self.depth -= 1
+
+def template_mapping(loader,node):
+    result={}
+    for k,v in node.value:
+        key=loader.construct_object(k,deep=True)
+        require(isinstance(key,str) and key not in result,'模板字段重复或字段名无效。')
+        result[key]=loader.construct_object(v,deep=True)
+    return result
+
+TemplateLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,template_mapping)
+
+def parse_template_yaml(source):
+    require(isinstance(source,str) and len(source.encode('utf-8'))<=65536,'模板 YAML 最多 64 KiB。')
+    try:doc=yaml.load(source,Loader=TemplateLoader)
+    except yaml.MarkedYAMLError as e:
+        mark=e.problem_mark
+        raise RuleError(f'模板 YAML 第 {mark.line+1} 行、第 {mark.column+1} 列格式无效。' if mark else '模板 YAML 格式无效。') from e
+    except (yaml.YAMLError,RecursionError,ValueError) as e:
+        if isinstance(e,RuleError):raise
+        raise RuleError('模板 YAML 格式无效。')
+    require(isinstance(doc,dict) and set(doc)=={'custom'},'模板顶层必须只有 custom；不接受成品客户端配置。')
+    custom=doc['custom']
+    require(isinstance(custom,dict) and set(custom)<= {'enable_rule_generator','overwrite_original_rules','proxy_groups','rulesets'},'custom 含未支持字段；不允许远程资源、import 或 script。')
+    require(custom.get('enable_rule_generator') is True and custom.get('overwrite_original_rules') is True,'模板必须启用规则生成并覆盖原规则。')
+    require('proxy_groups' not in custom or custom['proxy_groups'] in (TEMPLATE_GROUPS,[dict(TEMPLATE_GROUPS[0],name='PROXY')]),'proxy_groups 只支持标准 Proxy select 组（rule: [".*", "[]DIRECT"]）。')
+    entries=custom.get('rulesets')
+    require(isinstance(entries,list) and 1<=len(entries)<=257,'rulesets 需包含最多 256 条内联规则和末尾 FINAL。')
+    rules=[];fallback=None
+    for i,entry in enumerate(entries):
+        require(isinstance(entry,dict) and set(entry)=={'rule','group'} and isinstance(entry['rule'],str) and isinstance(entry['group'],str),'rulesets 仅支持 rule 与 group 内联字段。')
+        action='PROXY' if entry['group']=='Proxy' else entry['group']
+        require(action in ACTIONS,'group 仅支持 DIRECT、PROXY、REJECT。')
+        parts=entry['rule'].split(',')
+        if parts[0] in ('FINAL','MATCH'):
+            require(len(parts)==1 and i==len(entries)-1,'FINAL/MATCH 必须是最后一条且不含策略；策略写在 group。')
+            fallback=action
+        else:
+            require(len(parts)==2 or (len(parts)==3 and parts[0] in ('IP-CIDR','IP-CIDR6') and parts[2]=='no-resolve'),'内联 rule 不含策略，仅 IP 网段可带 no-resolve。')
+            rules.append(dict(type=parts[0],value=parts[1],action=action))
+    require(fallback is not None,'模板末尾需指定 FINAL 或 MATCH。')
+    return validate('template',dict(rules=rules,fallback=fallback))
+
+def template_yaml(body):
+    entries=[dict(rule=','.join((r['type'],r['value']))+(',no-resolve' if r['type'].startswith('IP-') else ''),group='Proxy' if r['action']=='PROXY' else r['action']) for r in body['rules']]
+    entries.append(dict(rule='FINAL',group='Proxy' if body['fallback']=='PROXY' else body['fallback']))
+    return yaml.safe_dump({'custom':{'enable_rule_generator':True,'overwrite_original_rules':True,'proxy_groups':TEMPLATE_GROUPS,'rulesets':entries}},allow_unicode=True,sort_keys=False)
+
+def request_body(kind,data):
+    if 'template_yaml' in data:
+        require(kind=='template','仅分流模板接受 template_yaml。')
+        return parse_template_yaml(data['template_yaml'])
+    return validate(kind,data.get('body'))
+
+def add_template_yaml(o,c=None):
+    if o['kind']!='template':return o
+    def source(version,body):
+        row=c.execute('SELECT source FROM template_sources WHERE id=? AND version=?',(o['id'],version)).fetchone() if c else None
+        return row[0] if row else template_yaml(body)
+    o['template_yaml']=source(o.get('version',0),o['body'])
+    if o.get('draft'):o['draft']['template_yaml']=source(0,o['draft']['body'])
+    for h in o.get('history',[]):h['template_yaml']=source(h['version'],h['body'])
+    return o
+
 def built(c,key):
     k,t,b=BUILTINS[key];d=c.execute('SELECT id FROM defaults WHERE kind=?',(k,)).fetchone()
     return dict(id=key,kind=k,title=t,body=b,builtin=True,is_default=key==(d[0] if d else 'default'),version=1,revision=0,deleted=False,targets=TARGETS if k=='template' else [],history=[],draft=None)
@@ -201,7 +281,7 @@ def item(c,key,private=False,detail=False):
         result=built(c,key)
         if not private:
             for f in ("draft","history","revision","deleted"):result.pop(f,None)
-        return result
+        return add_template_yaml(result,c) if private else result
     r=c.execute('SELECT * FROM items WHERE id=?',(key,)).fetchone()
     require(r and (private or (r['version'] and not r['deleted'])),'规则不存在。',404)
     v=c.execute('SELECT * FROM versions WHERE id=? AND version=?',(key,r['version'])).fetchone()
@@ -209,7 +289,7 @@ def item(c,key,private=False,detail=False):
     d=c.execute('SELECT id FROM defaults WHERE kind=?',(r['kind'],)).fetchone()
     o=dict(id=key,kind=r['kind'],title=v['title'] if v else draft['title'],body=json.loads(v['body']) if v else draft['body'],builtin=False,is_default=bool(d and d[0]==key),version=r['version'],targets=TARGETS if r['kind']=='template' else [])
     if private:o.update(revision=r['revision'],draft=draft,deleted=bool(r['deleted']),history=[dict(version=h['version'],title=h['title'],body=json.loads(h['body']),at=h['at'],action='publish') for h in c.execute('SELECT * FROM versions WHERE id=? ORDER BY version DESC',(key,))] if detail else [])
-    return o
+    return add_template_yaml(o,c) if private else o
 
 def list_items(c,private=False):
     keys=list(BUILTINS)+[r[0] for r in c.execute('SELECT id FROM items'+('' if private else ' WHERE deleted=0 AND version>0')+' ORDER BY rowid')]
@@ -253,12 +333,17 @@ def change(key=None):
         if action in ('draft','publish'):
             title=data.get('title')
             require(isinstance(title,str) and 0<len(title.strip())<=80 and all(ch.isprintable() for ch in title),'名称需为 1 至 80 个可显示字符。')
-            title=title.strip();body=validate(r['kind'],data.get('body'))
+            title=title.strip();body=request_body(r['kind'],data)
             if action=='draft':c.execute('UPDATE items SET draft=? WHERE id=?',(json.dumps(dict(title=title,body=body),ensure_ascii=False),key))
             else:
                 n=r['version']+1
                 c.execute('INSERT INTO versions VALUES (?,?,?,?,?)',(key,n,title,json.dumps(body,ensure_ascii=False),int(time.time())))
                 c.execute('UPDATE items SET version=?,draft=NULL WHERE id=?',(n,key))
+            if r['kind']=='template':
+                source_version=0 if action=='draft' else n
+                c.execute('DELETE FROM template_sources WHERE id=? AND version=?',(key,source_version))
+                if 'template_yaml' in data:c.execute('INSERT INTO template_sources VALUES (?,?,?)',(key,source_version,data['template_yaml']))
+                if action=='publish':c.execute('DELETE FROM template_sources WHERE id=? AND version=0',(key,))
         elif action=='default':
             require(r['version'],'请先发布。')
             c.execute('INSERT OR REPLACE INTO defaults VALUES (?,?)',(r['kind'],key))
@@ -274,7 +359,7 @@ def match():
     with db(True) as c:admin(c,True)
     d=request.get_json(silent=True)
     require(isinstance(d,dict) and isinstance(d.get('input'),str),'请输入待测试域名或 IP。')
-    b=validate('template',d.get('body'));v=d['input'].strip()
+    b=request_body('template',d);v=d['input'].strip()
     try:ip=ipaddress.ip_address(v)
     except ValueError:ip=None;v=canonical_domain(v)
     for i,r in enumerate(b['rules']):
