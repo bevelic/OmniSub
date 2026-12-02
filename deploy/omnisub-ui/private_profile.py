@@ -123,10 +123,11 @@ def _validate(profile):
     paths = set()
     for key, provider in providers.items():
         name(key)
-        need(isinstance(provider,dict) and set(provider) <= {'name','type','behavior','format','url','path','interval'})
-        need(provider.get('type') == 'http' and provider.get('behavior') in ('domain','ipcidr','classical'))
+        need(isinstance(provider,dict) and set(provider) <= {'name','type','behavior','format','url','path','interval','proxy'})
+        need('proxy' not in provider or provider['proxy'] in graph or provider['proxy']=='DIRECT')
+        need(provider.get('type', 'http' if profile['targets']==['stash'] else '') == 'http' and provider.get('behavior') in ('domain','ipcidr','classical'))
         need('format' not in provider or provider['format'] in ('yaml','text','mrs'))
-        if provider['type'] == 'http':
+        if provider.get('type','http') == 'http':
             https(provider.get('url'))
             need('payload' not in provider)
             path = provider.get('path')

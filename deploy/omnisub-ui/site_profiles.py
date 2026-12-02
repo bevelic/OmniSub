@@ -1,5 +1,8 @@
 """Immutable deployment-owned output profiles. No request-controlled filesystem paths."""
 import copy
+from functools import lru_cache
+import stat
+import private_profile
 import hashlib
 import ipaddress
 import json
@@ -63,8 +66,9 @@ def rule_parts(line, providers):
 
 
 def _validate(profile):
-    require(isinstance(profile, dict) and set(profile) == {'format', 'title', 'targets', 'config'})
+    require(isinstance(profile, dict) and {'format', 'title', 'targets', 'config'} <= set(profile) <= {'format', 'title', 'targets', 'config','sort_order'})
     require(type(profile['format']) is int and profile['format'] == 1)
+    require(type(profile.get('sort_order',0)) is int and 0 <= profile.get('sort_order',0) <= 1000)
     name(profile['title'])
     targets = profile['targets']
     require(isinstance(targets, list) and bool(targets) and len(targets) == len(set(targets))
@@ -137,6 +141,8 @@ def _validate(profile):
 
 def validate(profile):
     try:
+        if isinstance(profile,dict) and profile.get('format') == 2:
+            return private_profile.validate(profile)
         return _validate(profile)
     except (TypeError, KeyError, RecursionError, OverflowError):
         raise ValueError("站点输出模板格式无效。") from None
@@ -154,19 +160,28 @@ def load(ref):
     try:
         path = root / (ref + '.json')
         require(not path.is_symlink(), '站点输出模板文件无效。')
-        with path.open('rb') as stream:
-            raw = stream.read(MAX_BYTES + 1)
-        require(len(raw) <= MAX_BYTES, '站点输出模板过大。')
-        require(hashlib.sha256(raw).hexdigest()[:24] == ref[5:], '站点输出模板版本校验失败。')
-        def pairs(rows):
-            result = {}
-            for k, v in rows:
-                require(k not in result)
-                result[k] = v
-            return result
-        return validate(json.loads(raw, object_pairs_hook=pairs))
+        st = path.stat()
+        require(stat.S_ISREG(st.st_mode), '站点输出模板文件无效。')
+        require(st.st_size <= MAX_BYTES, '站点输出模板过大。')
+        return _read(path, ref, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
     except (OSError, UnicodeError, RecursionError, json.JSONDecodeError):
         raise ValueError('站点输出模板不存在或内容无效。') from None
+
+
+@lru_cache(maxsize=32)
+def _read(path, ref, file_identity):
+    # Every lookup stats the deployment-owned file. Replacement invalidates the cached parse.
+    with path.open('rb') as stream:
+        raw = stream.read(MAX_BYTES + 1)
+    require(len(raw) <= MAX_BYTES, '站点输出模板过大。')
+    require(hashlib.sha256(raw).hexdigest()[:24] == ref[5:], '站点输出模板版本校验失败。')
+    def pairs(rows):
+        result = {}
+        for k, v in rows:
+            require(k not in result)
+            result[k] = v
+        return result
+    return validate(json.loads(raw, object_pairs_hook=pairs))
 
 
 def catalog():
@@ -178,7 +193,7 @@ def catalog():
         result = []
         for ref in refs:
             p = load(ref)
-            result.append({'id': ref, 'title': p['title'], 'targets': p['targets'], 'format': 1})
+            result.append({'id': ref, 'title': p['title'], 'targets': p['targets'], 'format': p['format'], **{k:p[k] for k in ('sort_order','locked') if k in p}})
         return result
     except OSError:
         raise ValueError('站点输出模板目录不可用。') from None
@@ -189,7 +204,9 @@ def summarize(profile):
     return list(profile['config']['rules'])
 
 
-def render(profile, raw):
+def render(profile, raw, *, original_names=None):
+    if profile.get('format') == 2:
+        return private_profile.render(profile,raw,original_names=original_names)
     validate(profile)
     require(isinstance(raw, (str, bytes)) and len(raw) <= 3000000, '转换结果过大或格式无效。')
     try:
