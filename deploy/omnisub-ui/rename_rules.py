@@ -19,6 +19,9 @@ REGIONS = {
 REGION = re.compile(r"^(?:[\U0001F1E6-\U0001F1FF]{2}\s*)?\[([A-Za-z]{2})-([0-9]+)\].*$")
 REFERENCE = re.compile(r"\$([1-9])")
 
+def locked_name(name):
+    return isinstance(name, str) and "🔒" in name
+
 def valid_name(name):
     if not isinstance(name, str) or not name.strip() or len(name) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in name):
         raise RenameError("节点名称须为非空文本，最多512字符，且不含控制字符。")
@@ -65,7 +68,7 @@ class NameRule:
     def apply(self, name):
         if not isinstance(name,str) or len(name)>512 or any(ord(c)<32 or ord(c)==127 for c in name):
             raise RenameError("原名称须为最多512字符且不含控制字符的文本。")
-        if not name.strip(): return name, False
+        if not name.strip() or locked_name(name): return name, False
         try:
             if self.mode == "region":
                 match = REGION.fullmatch(name)

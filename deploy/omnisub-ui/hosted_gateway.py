@@ -12,7 +12,7 @@ import ssl
 import secrets
 from contextvars import ContextVar
 from time import monotonic
-from rename_rules import NameRule, NameBatch, RenameError, rename_names
+from rename_rules import locked_name, NameRule, NameBatch, RenameError, rename_names
 from smart_names import validate_rule, allocate
 from source_preview import name_key, rewrite, write_names, unpack, exported_names, Snapshots
 from collections import Counter
@@ -545,10 +545,74 @@ def prepare_parts(d, originals):
         rows = [{"before": a["name"], "after": b["name"], "changed": a["name"] != b["name"], "warnings": []} for a, b in zip(before, after)]
         if options.get("rename"):
             old, new = options["rename"].split("@")
-            for row in rows: row["after"] = row["after"].replace(old, new)
+            for row in rows:
+                if not locked_name(row["before"]): row["after"] = row["after"].replace(old, new)
+            if any(locked_name(r["before"]) for r in rows):
+                _, writers = unpack(parts)
+                parts = write_names(parts, writers, [{**r, "changed": r["before"] != r["after"]} for r in rows], d["target"])
         if rule: rename_names(rule, [r["name"] for r in before])
     return parts, total, auth, rows
 
+
+
+def protect_locked(parts, target):
+    """Keep protected names out of engine display transforms; filters ran earlier."""
+    records, writers = unpack(parts)
+    names = [r['name'] for r in records if locked_name(r['name'])]
+    check(len(names) == len(set(names)), "受保护节点名称重复，请先修改来源名称。")
+    if target in ini_sections:
+        check(not any(any(c in n for c in ',=[];#') for n in names),
+              "目标格式不能完整保留受保护节点名称中的分隔符。")
+    prefix = 'OmniSubLocked' + secrets.token_hex(16)
+    mapping = {}
+    rows = []
+    for i, record in enumerate(records):
+        name = record['name']
+        if locked_name(name):
+            check(record.get('writable', True), "来源没有可写名称，无法保护节点名称。")
+            token = prefix + ('%04d' % i)
+            mapping[token] = name
+            rows.append(dict(after=token, changed=True))
+        else:
+            rows.append(dict(after=name, changed=False))
+    return (write_names(parts, writers, rows, target), mapping) if mapping else (parts, {})
+
+
+def restore_locked(target, raw, mapping):
+    if not mapping: return raw
+    def label(value):
+        if not isinstance(value, str): return value
+        hits = [token for token in mapping if token in value]
+        if not hits: return value
+        check(len(hits) == 1, "无法唯一还原受保护节点名称。")
+        token = hits[0]
+        # Only the engine's documented display prefixes may surround our token.
+        bare = _FLAG_PREFIX.sub('', _TYPE_PREFIX.sub('', value, count=1))
+        check(bare == token, "转换器改写了受保护节点名称，已停止生成。")
+        return mapping[token]
+    def visit(value):
+        if isinstance(value, dict): return {k:visit(v) for k,v in value.items()}
+        if isinstance(value, list): return [visit(v) for v in value]
+        return label(value)
+    if target in yaml_targets:
+        return yaml.safe_dump(visit(yaml.safe_load(raw)), allow_unicode=True, sort_keys=False).encode()
+    if target == 'singbox':
+        return json.dumps(visit(json.loads(raw)), ensure_ascii=False).encode()
+    if target in {'ssd', 'sssub'}:
+        doc = json.loads(b64(raw[6:].decode())) if target == 'ssd' else json.loads(raw)
+        result = json.dumps(visit(doc), ensure_ascii=False).encode()
+        return b'ssd://' + base64.b64encode(result) if target == 'ssd' else result
+    if target in ini_sections:
+        text = raw.decode()
+        # INI references and names are unquoted because unsafe names were rejected.
+        pattern = r'(?:\[(?:SS|SSR|VMess|Trojan|Snell|HTTP|HTTPS|SOCKS5|WireGuard|Vless|Hysteria2?|Tuic|AnyTLS|Naive|Mieru|Unknown)\] )?(?:[\U0001F1E6-\U0001F1FF]{2}\s*)?'
+        for token, name in mapping.items():
+            text = re.sub(pattern + re.escape(token) + r'(?![A-Za-z0-9])', lambda _:name, text, flags=re.I)
+        return text.encode()
+    links = b64(raw.decode().strip()).decode().splitlines()
+    records, writers = unpack(links)
+    rows = [dict(after=label(r['name']), changed=label(r['name']) != r['name']) for r in records]
+    return base64.b64encode('\n'.join(write_names(links, writers, rows, target)).encode())
 
 _TYPE_PREFIX = re.compile(r"^\[(?:SS|SSR|VMess|Trojan|Snell|HTTP|HTTPS|SOCKS5|WireGuard|Vless|Hysteria2?|Tuic|AnyTLS|Naive|Mieru|Unknown)\] ", re.I)
 _FLAG_PREFIX = re.compile(r"^(?:[\U0001F1E6-\U0001F1FF]{2}\s*)+")
@@ -687,6 +751,7 @@ def _build(d, originals, preview=False):
     preserve_membership = public_routes or bool(profile and profile.get('format',1) == 2 and name_options.intersection(d.get('options',{})))
     parts, total, auth, preview_rows = prepare_parts(d, originals)
     t = d["target"]
+    parts, locked = protect_locked(parts, t)
     site_output = d.get("template","").startswith("site-")
     # Preserve source identity and rename previews; adapt only the final Stash export.
     export_parts = for_stash_profile(parts) if t == "stash" else parts
@@ -698,7 +763,7 @@ def _build(d, originals, preview=False):
         params.update(add_emoji="false", remove_emoji="false")
     if t == "singbox" and d.get("template") == "lan":
         params["config"] = "base/public-lan-singbox.ini"
-    if d.get("options", {}).get("rename"):
+    if d.get("options", {}).get("rename") and not locked:
         old, new = d["options"]["rename"].split("@")
         params["rename"] = re.escape(old) + "@" + new
     if d["list"] or site_output:
@@ -737,6 +802,7 @@ def _build(d, originals, preview=False):
         check(len(raw) <= 3_000_000, "转换结果过大。")
     if t == "surge":
         raw = b"\n".join(line for line in raw.split(b"\n") if not line.startswith(b"#!MANAGED-CONFIG"))
+    raw = restore_locked(t, raw, locked)
     deferred_profile = center.site_profile(d["template"]) if site_output else None
     if site_output and deferred_profile.get("format",1) != 2 and not public_routes:
         try:
@@ -750,7 +816,7 @@ def _build(d, originals, preview=False):
     check(Counter(row[:3] for row in actual_auth) == Counter(row[:3] for row in auth), "转换后的 Hysteria2 认证与来源不一致，已停止交付。")
     check(Counter(actual_auth) == Counter(auth), "所选格式未完整保留 Hysteria2 跳跃端口，请更换目标格式。")
     check(written == total, "所选格式不能完整保留这组节点，已停止生成。请按协议拆分或更换格式。")
-    if smart or preview or preserve_membership:
+    if smart or preview or preserve_membership or locked:
         final_names = exported_names(t, raw, ini_sections)
         check(len(final_names) == total, "无法逐项核对目标导出的节点名称，已停止生成。")
         check(all(isinstance(n, str) and n.strip() for n in final_names), "目标格式没有可展示的节点名称，无法完整预览。")

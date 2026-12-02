@@ -5,7 +5,7 @@ import json
 import re
 import unicodedata
 from decimal import Decimal
-from rename_rules import REGIONS, RenameError, valid_name
+from rename_rules import locked_name, REGIONS, RenameError, valid_name
 from region_data import REGION_NAMES
 
 VERSION = 'smart-v1'
@@ -148,8 +148,8 @@ def allocate(records,rule,key):
     for record in records:
         info=parse_name(record['name'],rule)
         identity=json.dumps(record['identity'],sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()
-        rows.append({'before':record['name'],**info,'after':record['name'], '_id':hmac.new(key,identity,hashlib.sha256).digest(), '_writable':record.get('writable',True)})
-    reserved={r['before'] for r in rows if not r['region'] or not r['_writable']}
+        rows.append({'before':record['name'],**info,'after':record['name'], '_id':hmac.new(key,identity,hashlib.sha256).digest(), '_writable':record.get('writable',True), '_locked':locked_name(record['name'])})
+    reserved={r['before'] for r in rows if not r['region'] or not r['_writable'] or r['_locked']}
     display_names=V2_COUNTRIES if rule.get('version')=='smart-v2' else COUNTRIES
     used={code:set() for code in display_names}
     # Reserve every original number before allocating any missing/duplicate number.
@@ -158,6 +158,7 @@ def allocate(records,rule,key):
     assigned=set()
     ordered = rows if rule.get('version') == 'smart-v2' and rule.get('numbering') == 'sequential' else sorted(rows,key=lambda r:(r['_id'],r['before']))
     for row in ordered:
+        if row['_locked']: continue
         if not row['_writable']:
             row['warnings'].append('来源没有可写名称，保留原样');continue
         code=row['region']
@@ -173,7 +174,7 @@ def allocate(records,rule,key):
         row['after']=valid_name(display(row['number']));reserved.add(row['after'])
     for row in rows:
         row['changed']=row['before']!=row['after']
-        del row['_id'];del row['_writable'];del row['suffix']
+        del row['_id'];del row['_writable'];del row['_locked'];del row['suffix']
     return rows
 
 
