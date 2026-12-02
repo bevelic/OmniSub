@@ -179,7 +179,7 @@ def recipe(obj, archived=False):
     custom = not site and template not in template_paths
     if custom: center.resolve(template, "template", archived)
     profile = center.site_profile(template) if site else None
-    supported = ['clash','stash'] if site else (center.TARGETS if custom else template_targets)
+    supported = ['clash','stash'] if site else ((center.TARGETS if archived else center.custom_targets()) if custom else template_targets)
     if site: supported = [target for target in supported if target in profile['targets']]
     check(template == "default" or (t in supported and not obj.get("list")),
           "所选模板不适用于当前客户端或节点列表。")

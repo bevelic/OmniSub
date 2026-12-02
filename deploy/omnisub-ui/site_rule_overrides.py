@@ -106,11 +106,10 @@ def state(key, profile, detail=False):
     with db() as con:
         rows = con.execute('SELECT * FROM overlays WHERE id=? ORDER BY version DESC'+('' if detail else ' LIMIT 1'), (key,)).fetchall()
     version = rows[0]['version'] if rows else 0
-    _, original, _, groups = partition(profile)
-    rules = json.loads(rows[0]['rules']) if rows else original
     result = dict(version=version, revision=version, ref=f'{key}@{version}' if version else key)
     if detail:
-        prefix, _, final, _ = partition(profile)
+        prefix, original, final, groups = partition(profile)
+        rules = json.loads(rows[0]['rules']) if rows else original
         result.update(template_yaml=source(rules), editable_groups=groups, protected_rules=prefix,
                       protected_fallback=final, editable=True, history=[dict(version=r['version'],at=r['at'],action=r['action'],template_yaml=source(json.loads(r['rules']))) for r in rows])
     return result

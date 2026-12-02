@@ -299,6 +299,9 @@ def site_profile(key):
     except ValueError as error:
         raise RuleError(str(error),getattr(error,"status",422)) from error
 
+def custom_targets():
+    return ["clash","stash"] if os.getenv("OMNISUB_GOOGLE_EGRESS_FILE") else TARGETS
+
 def preferred_template(target):
     """Resolve the current default once, when issuing a new subscription."""
     with db() as c:
@@ -307,7 +310,7 @@ def preferred_template(target):
         if key.startswith('site-'):
             profile=site_profile(key)
             return site_rules.state(key,profile)['ref'] if not profile.get('locked',False) and target in profile['targets'] else 'default'
-        if key in BUILTINS or target not in TARGETS:
+        if key in BUILTINS or target not in custom_targets():
             return key if key in BUILTINS else 'default'
         rule=item(c,key)
         return f"{key}@{rule['version']}"
@@ -341,7 +344,7 @@ def item(c,key,private=False,detail=False):
     v=c.execute('SELECT * FROM versions WHERE id=? AND version=?',(key,r['version'])).fetchone()
     draft=json.loads(r['draft']) if r['draft'] else None
     d=c.execute('SELECT id FROM defaults WHERE kind=?',(r['kind'],)).fetchone()
-    o=dict(id=key,kind=r['kind'],title=v['title'] if v else draft['title'],body=json.loads(v['body']) if v else draft['body'],builtin=False,is_default=bool(d and d[0]==key),version=r['version'],targets=TARGETS if r['kind']=='template' else [])
+    o=dict(id=key,kind=r['kind'],title=v['title'] if v else draft['title'],body=json.loads(v['body']) if v else draft['body'],builtin=False,is_default=bool(d and d[0]==key),version=r['version'],targets=custom_targets() if r['kind']=='template' else [])
     if private:o.update(revision=r['revision'],draft=draft,deleted=bool(r['deleted']),history=[dict(version=h['version'],title=h['title'],body=json.loads(h['body']),at=h['at'],action='publish') for h in c.execute('SELECT * FROM versions WHERE id=? ORDER BY version DESC',(key,))] if detail else [])
     return add_template_yaml(o,c) if private else o
 
@@ -463,6 +466,10 @@ def rule_output(t,raw,b):
         cfg=yaml.safe_load(raw)
         require(any(g.get('name')=='Proxy' for g in cfg.get('proxy-groups',[])),'配置缺少标准代理组。')
         cfg['rules']=lines+['MATCH,'+group(b['fallback'])]
+        if os.getenv('OMNISUB_GOOGLE_EGRESS_FILE') and t in ('clash','stash'):
+            from site_egress import protect_custom
+            try: cfg=protect_custom(cfg,t)
+            except ValueError as error: raise RuleError(str(error)) from error
         return yaml.safe_dump(cfg,allow_unicode=True,sort_keys=False).encode()
     if t in ('surge','surfboard','loon'):
         txt=raw.decode()

@@ -131,3 +131,15 @@ def tune_stash(group,nodes):
     for node in nodes:
         if node['name'] in selected:node['benchmark-url']=group['url']
     if selected:group['proxies']=[n for n in group['proxies'] if n!='REJECT']
+
+def protect_custom(cfg, target):
+    """Apply the deployment policy to a user-created full YAML configuration."""
+    identity=key()
+    if not identity or target not in ('clash','stash'):return cfg
+    cfg=install({'config':cfg}, identity)['config']
+    group=cfg['proxy-groups'][-1]
+    group.pop('site-routes')
+    nodes=cfg.get('proxies',[])
+    group['proxies']=members([],nodes)
+    if target=='stash':tune_stash(group,nodes)
+    return cfg
