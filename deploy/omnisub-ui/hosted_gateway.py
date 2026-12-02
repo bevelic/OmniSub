@@ -77,11 +77,28 @@ def b64(text):
     return base64.b64decode(text + "=" * (-len(text) % 4), altchars=b"-_", validate=True)
 
 
-def remote(url):
-    for _ in range(3):
+def source_address(url):
+    try:
         p = urlsplit(url)
-        check(p.scheme == "https" and p.hostname and not p.username and not p.password
-              and p.port in (443, None) and p.hostname.lower().rstrip(".") != os.environ["PUBLIC_HOST"],
+        port = p.port
+    except ValueError:
+        raise InputError("订阅来源的网址或端口格式无效。") from None
+    check(p.hostname and p.username is None and p.password is None and not p.netloc.endswith(":"),
+          "请填写不含用户名和密码的完整订阅网址。")
+    return p, port
+
+
+def remote(url):
+    # Promote only the user-supplied URL. Redirects must independently use HTTPS.
+    initial, port = source_address(url)
+    if initial.scheme == "http":
+        check(port in (None, 80), "HTTP 来源仅支持默认端口 80，本站会通过 HTTPS（443）读取。")
+        host = initial.netloc if port is None else initial.netloc.rsplit(":", 1)[0]
+        url = initial._replace(scheme="https", netloc=host, fragment="").geturl()
+    for _ in range(3):
+        p, port = source_address(url)
+        check(p.scheme == "https" and port in (443, None)
+              and p.hostname.lower().rstrip(".") != os.environ["PUBLIC_HOST"],
               "订阅来源必须是其他站点的公开 HTTPS 地址（443 端口）。")
         addresses = [x[4][0] for x in socket.getaddrinfo(p.hostname, 443, type=socket.SOCK_STREAM)]
         for addr in addresses:
@@ -102,6 +119,10 @@ def remote(url):
             data = r.read(LIMIT + 1)
             check(0 < len(data) <= LIMIT, "每份来源最多 500 KB。")
             return data.decode("utf-8-sig").strip()
+        except ssl.SSLError:
+            raise InputError("无法与订阅来源建立受信任的 HTTPS 连接，请确认来源支持 HTTPS 且证书有效。") from None
+        except (OSError, http.client.HTTPException):
+            raise InputError("未能通过 HTTPS 读取订阅，请确认来源可用后重试。") from None
         finally:
             conn.close()
     raise InputError("订阅来源重定向次数过多。")
@@ -160,6 +181,48 @@ def recipe(obj, archived=False):
             **({"template": template} if template != "default" else {})}
 
 
+def hop_ports(value):
+    """Return ordered inclusive intervals without expanding them into individual ports."""
+    message = "Hysteria2 端口无效，请使用 1 至 65535 的端口或端口范围。"
+    check(type(value) in (str, int) and 0 < len(str(value)) <= 4096, message)
+    result = []
+    for token in str(value).split(","):
+        m = re.fullmatch(r"([0-9]{1,5})(?:[-:]([0-9]{1,5}))?", token.strip())
+        check(m, message)
+        first, last = int(m[1]), int(m[2] or m[1])
+        check(1 <= first <= last <= 65535, message)
+        result.append((first, last))
+    return result
+
+
+def hy2_endpoint(host, port, password, ports=None):
+    intervals = hop_ports(ports if ports is not None else port)
+    if port is None:
+        primary = intervals[0][0]
+    else:
+        check(type(port) in (int, str) and re.fullmatch(r"[0-9]{1,5}", str(port))
+              and 1 <= int(port) <= 65535, "Hysteria2 的主端口必须在 1 至 65535 之间。")
+        primary = int(port)
+    # Different clients serialize the same set as ranges, singletons, or both.
+    merged = []
+    for first, last in sorted(intervals):
+        if merged and first <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(last, merged[-1][1]))
+        else:
+            merged.append((first, last))
+    return str(host).lower(), primary, password, tuple(merged)
+
+
+def hy2_uri_endpoint(p):
+    authority = p.netloc.rpartition("@")[2]
+    if authority.startswith("["):
+        authority = authority.partition("]")[2]
+    spec = authority.partition(":")[2] or "443"
+    extra = dict(parse_qsl(p.query)).get("ports")
+    return hy2_endpoint(p.hostname, None, unquote(p.netloc.rpartition("@")[0]),
+                        spec + "," + extra if extra else spec)
+
+
 def inspect_sources(src, options=None, output_target=None, capture=False):
     options = options or {}
     def selected(name):
@@ -194,6 +257,12 @@ def inspect_sources(src, options=None, output_target=None, capture=False):
             rows=[n for n in doc["proxies"] if selected(n["name"])]
             if not rows: return
             for n in rows:
+                if n.get("type") in ("hysteria2","hy2") and n.get("ports") is not None:
+                    ranges = hop_ports(n["ports"])
+                    port = n.get("port")
+                    if port is None or type(port) is int and port == 0 or port == "0":
+                        n["port"] = ranges[0][0]
+                    n["ports"] = ",".join(str(a) if a == b else f"{a}-{b}" for a,b in ranges)
                 if capture: continue
                 check(isinstance(n,dict) and isinstance(n.get("name"),str) and n.get("server") and n.get("port"),"YAML 节点缺少名称、地址或端口。")
                 pins |= any(str(k).lower() in ("fingerprint","server-cert-fingerprint","pinsha256","certificate-public-key-sha256") and n[k] for k in n)
@@ -201,7 +270,7 @@ def inspect_sources(src, options=None, output_target=None, capture=False):
                     pw=n.get("auth",n.get("password"))
                     check(isinstance(pw,str) and pw and pw==n.get("password",pw),"Hysteria2 的认证字段为空或不一致。")
                     n.update(auth=pw,password=pw)
-                    auth.append((str(n["server"]).lower(),int(n["port"]),pw))
+                    auth.append(hy2_endpoint(n["server"],n["port"],pw,n.get("ports")))
             if compiled_rule:
                 for node in rows: node["name"] = rename(node["name"])
             count+=len(rows)
@@ -209,11 +278,12 @@ def inspect_sources(src, options=None, output_target=None, capture=False):
             return
         for line in lines:
             check("|" not in line.partition("#")[0], "每个来源请单独写一行。")
+            if line.lower().startswith(("http://", "https://")):
+                check(root, "订阅内容中包含嵌套网址，请直接填写原订阅地址。")
+                add(remote(line)); continue
             p=urlsplit(line)
             if "|" in p.fragment:
                 line = line.partition("#")[0] + "#" + quote(unquote(p.fragment), safe="")
-            if p.scheme=="https" and root:
-                add(remote(line)); continue
             check(p.scheme in schemes and len(line)<=16384,"存在不支持的来源或嵌套网址。")
             name = unquote(p.fragment)
             can_rename = bool(name)
@@ -258,9 +328,9 @@ def inspect_sources(src, options=None, output_target=None, capture=False):
                 check(secret and p.hostname,"Hysteria2 节点缺少认证或服务器地址。")
                 # Current release can leave percent escapes in exported credentials.
                 check("%" not in p.netloc.rpartition("@")[0], "此版本不能可靠转换含转义口令的 Hysteria2 链接，请改用节点 YAML。")
-                auth.append((p.hostname.lower(),p.port or 443,secret))
+                auth.append(hy2_uri_endpoint(p))
             count+=1;parts.append(line)
-    check(sum(s.strip().startswith("https://") for s in src.splitlines())<=4,"一次最多合并 4 个订阅。")
+    check(sum(s.strip().lower().startswith(("http://", "https://")) for s in src.splitlines())<=4,"一次最多合并 4 个订阅。")
     add(src,True)
     check(0<count<=512,"一次可转换 1 至 512 个节点。")
     check(capture or not pins,"此版本尚不能在所有格式保留证书指纹，已停止转换。请在对应客户端使用原配置。")
@@ -326,7 +396,7 @@ def count_output(t, raw):
     if t in yaml_targets:
         rows = yaml.safe_load(raw)["proxies"]
         field = "auth" if t == "stash" else "password"
-        auth = [(str(n.get("server")).lower(), int(n["port"]), n.get(field))
+        auth = [hy2_endpoint(n.get("server"), n["port"], n.get(field), n.get("ports"))
                 for n in rows if n.get("type") == "hysteria2"]
         return len(rows), auth
     if t in ini_sections:
@@ -356,9 +426,11 @@ def count_output(t, raw):
                     if t == "surge":
                         opts = dict(v.strip().split("=", 1) for v in row[3:] if "=" in v)
                         password = opts.get("password")
+                        ports = opts["port-hopping"].replace(";",",") if "port-hopping" in opts else None
                     else:
                         password = row[3]
-                    auth.append((row[1].strip().lower(), int(row[2]), password))
+                        ports = None
+                    auth.append(hy2_endpoint(row[1].strip(), row[2], password, ports))
         # Until credentials in other INI dialects can be verified, the shared
         # equivalence check rejects Hysteria2 input rather than risking data loss.
         return len(rows), auth
@@ -367,7 +439,8 @@ def count_output(t, raw):
         rows = [r for r in doc.get("outbounds", []) if r.get("server")
                 and r.get("type") not in {"direct", "block", "dns", "selector", "urltest"}]
         endpoints = [r for r in doc.get("endpoints", []) if r.get("type") == "wireguard"]
-        auth = [(str(r["server"]).lower(), int(r["server_port"]), r.get("password"))
+        auth = [hy2_endpoint(r["server"], r.get("server_port"), r.get("password"),
+                             ",".join(r["server_ports"]) if "server_ports" in r else None)
                 for r in rows if r.get("type") == "hysteria2"]
         return len(rows) + len(endpoints), auth
     if t in {"ssd", "sssub"}:
@@ -386,10 +459,10 @@ def count_output(t, raw):
               for link in links), "OmniSub 返回了所选格式不支持的节点链接。")
     for p in links:
         if p.scheme in {"hysteria2", "hy2"}:
-            auth.append((p.hostname.lower(), p.port or 443, unquote(p.netloc.rpartition("@")[0])))
+            auth.append(hy2_uri_endpoint(p))
         elif t in {"v2rayn", "v2rayng"} and p.netloc == "hysteria2":
             row = json.loads(b64(p.path.removeprefix("/")))
-            auth.append((row["Address"].lower(), int(row["Port"]), row.get("Password")))
+            auth.append(hy2_endpoint(row["Address"], row["Port"], row.get("Password"), row.get("Ports") or None))
     return len(links), auth
 
 
@@ -512,7 +585,8 @@ def build(d, originals=None, preview=False):
     if d.get("template","default") not in template_paths:
         raw = center.rule_output(t, raw, center.resolve(d["template"], "template", True))
     written, actual_auth = count_output(t, raw)
-    check(Counter(actual_auth) == Counter(auth), "转换后的 Hysteria2 认证与来源不一致，已停止交付。")
+    check(Counter(row[:3] for row in actual_auth) == Counter(row[:3] for row in auth), "转换后的 Hysteria2 认证与来源不一致，已停止交付。")
+    check(Counter(actual_auth) == Counter(auth), "所选格式未完整保留 Hysteria2 跳跃端口，请更换目标格式。")
     check(written == total, "所选格式不能完整保留这组节点，已停止生成。请按协议拆分或更换格式。")
     if smart or preview:
         final_names = exported_names(t, raw, ini_sections)
