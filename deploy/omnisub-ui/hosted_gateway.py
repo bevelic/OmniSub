@@ -537,7 +537,10 @@ def match_display(rows, exported, opts):
 
 def build(d, originals=None, preview=False):
     smart = d.get("options", {}).get("rename_rule", {}).get("mode") == "smart"
-    if smart or originals is not None or preview:
+    profile = center.site_profile(d['template']) if d.get('template','').startswith('site-') else None
+    name_options = {'rename_rule','rename','emoji','add_emoji','remove_emoji','append_type'}
+    preserve_membership = bool(profile and profile.get('format',1) == 2 and name_options.intersection(d.get('options',{})))
+    if smart or originals is not None or preview or preserve_membership:
         originals = materialize(d) if originals is None else originals
         parts, total, auth, preview_rows = prepare_parts(d, originals)
     else:
@@ -606,12 +609,13 @@ def build(d, originals=None, preview=False):
     check(Counter(row[:3] for row in actual_auth) == Counter(row[:3] for row in auth), "转换后的 Hysteria2 认证与来源不一致，已停止交付。")
     check(Counter(actual_auth) == Counter(auth), "所选格式未完整保留 Hysteria2 跳跃端口，请更换目标格式。")
     check(written == total, "所选格式不能完整保留这组节点，已停止生成。请按协议拆分或更换格式。")
-    if smart or preview:
+    if smart or preview or preserve_membership:
         final_names = exported_names(t, raw, ini_sections)
         check(len(final_names) == total, "无法逐项核对目标导出的节点名称，已停止生成。")
         check(all(isinstance(n, str) and n.strip() for n in final_names), "目标格式没有可展示的节点名称，无法完整预览。")
         check(len(set(final_names)) == len(final_names), "目标导出存在重复名称，已停止生成。")
         # Match by name when unchanged; engine sort/emoji/type overlays may reorder.
+        check(isinstance(preview_rows,list) and len(preview_rows)==total, "无法完整核对改名前名称，已停止生成以保留模板分组。")
         generated = [r["after"] for r in preview_rows]
         expected = Counter(generated)
         # A format exporter must not silently alter generated names. Explicit display
@@ -624,7 +628,12 @@ def build(d, originals=None, preview=False):
         for row in preview_rows: row["changed"] = row["before"] != row["after"]
     if site_output and deferred_profile.get("format",1) == 2:
         try:
-            raw = site_profiles.render(deferred_profile,raw)
+            if preserve_membership:
+                aliases = {row['after']:row['before'] for row in preview_rows}
+                check(len(aliases)==total, "无法唯一核对改名前名称，已停止生成以保留模板分组。")
+                raw = site_profiles.render(deferred_profile,raw,original_names=aliases)
+            else:
+                raw = site_profiles.render(deferred_profile,raw)
         except ValueError as e:
             raise InputError(str(e)) from e
     if preview: return raw, written, preview_rows

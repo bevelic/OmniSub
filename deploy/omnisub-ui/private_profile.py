@@ -172,7 +172,7 @@ def validate(profile):
         raise ValueError(ERROR) from None
 
 
-def render(profile,raw):
+def render(profile,raw,original_names=None):
     validate(profile)
     need(isinstance(raw,(str,bytes)) and len(raw) <= 3000000)
     try:
@@ -199,7 +199,13 @@ def render(profile,raw):
             need(key not in seen, '输入节点存在循环引用。')
             seen.add(key)
             key = incoming_graph[key]
-    if profile['targets'] == ['clash']:
+    if original_names is not None:
+        need(isinstance(original_names,dict) and set(original_names) == incoming_names,
+             '无法完整核对改名前名称，已停止生成以保留模板分组。')
+        for original in original_names.values():
+            need(isinstance(original,str) and 0 < len(original) <= 512 and not any(ord(c)<32 or ord(c)==127 for c in original),
+                 '改名前名称无效，无法安全匹配模板分组。')
+    if profile['targets'] == ['clash'] and original_names is None:
         result['proxy-providers'] = {'input':{'type':'inline','payload':copy.deepcopy(incoming)}}
     else:
         result['proxies'] = fixed + copy.deepcopy(incoming)
@@ -207,7 +213,7 @@ def render(profile,raw):
             if group.pop('use',None):
                 include = pattern(group.pop('filter',''))
                 exclude = pattern(group.pop('exclude-filter')) if 'exclude-filter' in group else None
-                matched = [node['name'] for node in incoming if include.search(node['name']) and not (exclude and exclude.search(node['name']))]
+                matched = [node['name'] for node in incoming if include.search((original_names or {}).get(node['name'],node['name'])) and not (exclude and exclude.search((original_names or {}).get(node['name'],node['name'])))]
                 explicit = group.get('proxies',[])
                 # Preserve explicit candidate order; REJECT is a final empty-group fallback.
                 candidates = [ref for ref in explicit if ref != 'REJECT'] + matched
