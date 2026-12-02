@@ -65,3 +65,11 @@ python3 deploy/omnisub-ui/sync_google_services.py \
 ```sh
 python3 -B -m unittest discover -s deploy/omnisub-ui -p test_google_services.py
 ```
+
+## 本站的出口策略
+
+设置 `OMNISUB_GOOGLE_EGRESS_FILE` 后，站点模板在业务规则之前安装上述快照，并把 Google DNS 已指定的代理改到同一组。顺序固定为 **美国 CN2 → 香港入口、美国出口 → 已核验的美国机场节点**。独立 DIA 不占用香港转美的顺位。认证与节点地址只保存在私有配置中。节点改名不会改变匹配，未核验、换了连接参数或另有前置代理的输入不作为美国出口。普通未受限模板不会公开专线：用户可输入同一管理员 PIN 加入私有美国线路，签发时验证，更新链接不包含 PIN；换 PIN 会使受限链接失效。
+
+核验新的机场出口时，请通过该节点单独确认真实出口国家与 Google 可访问性，再由管理员更新私有清单。`build_egress_registry.py --verified /private/verified.json --probe-url 'https://<站点>/healthz?egress=us' --out /private/egress.json` 读取本地数组，每项为 `{role,node,country,google_status}`。工具只整理证据，不进行联网探测，也不由匿名转换请求触发。输出文件只含连接指纹和分类。保留原记录，新清单整体替换；部署时设为仅服务账号和管理员可读。`OMNISUB_ROUTE_DONORS` 是两个经过审核的锁定站点模板 ID（依次为 Clash、Stash）；只取登记的美国 CN2 及香港转美节点。
+
+客户端每 60 秒通过候选节点访问站点的国家探针；Cloudflare 判断为美国时返回 204，其余及未知返回 403。Mihomo 使用精确的 204 和 REJECT 保护全坏情形。Stash 使用逐节点 benchmark URL，未验证其对 403 的判活行为。核验是时间点证据，不能消除客户端启动或两次探测间运营商更换出口造成的窗口。纯节点列表没有分流规则。新增 Google 服务需更新快照；用户自己切到全局模式也会改变路由行为。
