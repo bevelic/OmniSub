@@ -6,6 +6,8 @@ Rows: nodes | old rewrite seconds | new rewrite seconds | unpack seconds | peak 
 20  | 0.042993 | 0.016682 | 0.002656 | 139704
 200 | 2.754019 | 0.061339 | 0.025348 | 1416119
 512 | 18.273765 | 0.149735 | 0.064954 | 3874791
+After expanding aliases and precompiling the country patterns, the same local
+20/200/512 fixture measured 0.006677/0.059420/0.151833 seconds.
 Time excludes fixture creation; peak uses a separate tracemalloc run. The old
 rewrite serialized each whole YAML document once per node; the new path once per
 changed document. These are source-processing timings, not real-export timings.
@@ -25,7 +27,7 @@ import yaml
 from cryptography.fernet import Fernet
 from rename_rules import rename_names, RenameError
 from smart_names import allocate
-from source_preview import rewrite, unpack, exported_names, Snapshots
+from source_preview import rewrite, unpack, exported_names, Snapshots, name_key
 import hosted_gateway as gateway
 
 RULE={'mode':'smart','version':'smart-v1'}
@@ -42,6 +44,38 @@ class SmartTests(unittest.TestCase):
         names=['Vendor US Seattle 1','[DE-03] tail','Vendor KR Seoul 1','Vendor HK city 2']
         self.assertEqual([r['after'] for r in allocate(records(names),RULE,b'key')],['美国 01','德国 03','韩国 01','香港 02'])
         self.assertEqual(rename_names({'mode':'region'},['[US-7]'])[0]['after'],'🇺🇸 美国 7')
+    def test_flags_aliases_conflicts_and_literal_words(self):
+        names=['🇺🇸 synthetic premium 8','🇺🇸 synthetic premium 1','🇺🇸 DE route 2','🇺🇸 🇰🇷 route 3',
+               '🇺🇸 United States Seattle7','Tokyo7','法蘭克福8','Switzerland 7','Mumbai8',
+               'is it my preferred route','unknown premium 8']
+        rows=allocate(records(names),RULE,b'key')
+        self.assertEqual([r['after'] for r in rows[:2]],['美国 08','美国 01'])
+        for i in [2,3,9,10]:self.assertEqual(rows[i]['after'],names[i])
+        self.assertEqual(rows[2]['warnings'],['多个地区'])
+        self.assertEqual([r['after'] for r in rows[4:9]],['美国 07','日本 07','德国 08','瑞士 07','印度 08'])
+        self.assertFalse(any('🇺🇸' in r['after'] for r in rows if r['changed']))
+        tags={**RULE,'keep_words':['AI','OpenAI','Disney','Disney+','A.I','literal[word]']}
+        tagrows=allocate(records(['US 1 OpenAI Disney A.I literal[word]',
+                                 'US 2 AI Disney+ A0I literalword',
+                                 'US 3 不支持 Disney OpenAI',
+                                 'US 4 A.Ix literal[other]']),tags,b'key')
+        self.assertEqual(tagrows[0]['after'],'美国 01 OpenAI Disney+ A.I literal[word]')
+        self.assertEqual(tagrows[1]['after'],'美国 02 AI Disney+')
+        self.assertNotIn('Disney+',tagrows[2]['after'])
+        self.assertEqual(tagrows[3]['after'],'美国 04')
+        numeric=allocate(records(['US 2 literal[1]']),{**RULE,'keep_words':['literal[1]']},b'key')[0]
+        self.assertEqual(numeric['after'],'美国 02 literal[1]')
+        self.assertEqual(numeric['number_source'],'original')
+    def test_existing_name_key_has_no_write_or_fsync(self):
+        first=name_key()
+        with patch('source_preview.os.fsync',side_effect=AssertionError('fsync existing key')), patch('source_preview.os.link',side_effect=AssertionError('link existing key')), patch('source_preview.secrets.token_hex',side_effect=AssertionError('temp name existing key')):
+            self.assertEqual(name_key(),first)
+        path=Path(os.environ['OMNISUB_NAME_KEY_FILE']);path.chmod(0o644)
+        with self.assertRaises(RenameError):name_key()
+        path.chmod(0o600);path.write_bytes(b'wrong')
+        with self.assertRaises(RenameError):name_key()
+        self.assertEqual(path.read_bytes(),b'wrong')
+
     def test_city_numbers_touching_letters_in_two_batches(self):
         batches=[['Vendor US-Seattle1','Vendor US-Seattle8','Vendor KR-Seoul1','Vendor KR-Seoul8','HK-Hy2-2'],
                  ['Vendor US-Seattle8 | IPLC','Vendor US-Seattle1 | IPLC','Vendor KR-Seoul8 | IPLC','Vendor KR-Seoul1 | IPLC','HK-Hy2-2']]

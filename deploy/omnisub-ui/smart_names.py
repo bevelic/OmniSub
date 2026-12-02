@@ -8,12 +8,60 @@ from decimal import Decimal
 from rename_rules import REGIONS, RenameError, valid_name
 
 VERSION = 'smart-v1'
-ALIASES = {'US':['美国','美國','United States','USA'], 'KR':['韩国','韓國','South Korea','Korea'],
- 'HK':['香港','Hong Kong'], 'TW':['台湾','台灣','Taiwan'], 'JP':['日本','Japan'],
- 'SG':['新加坡','Singapore'], 'DE':['德国','德國','Germany'], 'GB':['英国','英國','United Kingdom'],
- 'CA':['加拿大','Canada'], 'AU':['澳大利亚','Australia'], 'FR':['法国','法國','France']}
-WORD_ALIASES = {'Netflix':['Netflix','奈飞','奈飛'], 'Disney+':['Disney+','Disney Plus'],
+# This dictionary is part of smart-v1; the legacy region dictionary is unchanged.
+COUNTRIES = {**REGIONS, 'PK':'巴基斯坦','SA':'沙特阿拉伯','IS':'冰岛','AT':'奥地利','BE':'比利时',
+ 'DK':'丹麦','CZ':'捷克','HU':'匈牙利','RO':'罗马尼亚','GR':'希腊','LU':'卢森堡','CL':'智利',
+ 'CO':'哥伦比亚','PE':'秘鲁','EG':'埃及','NG':'尼日利亚','BD':'孟加拉国'}
+ALIASES = {
+ 'US':['美國','United States','USA','Seattle','西雅图','西雅圖','Los Angeles','洛杉矶','洛杉磯','New York','纽约','紐約'],
+ 'KR':['韓國','South Korea','Korea','Seoul','首尔','首爾','Busan','釜山'],
+ 'HK':['Hong Kong','Hongkong'], 'TW':['台灣','Taiwan','Taipei','台北'],
+ 'JP':['Japan','Tokyo','东京','東京','Osaka','大阪'], 'SG':['Singapore','狮城','獅城'],
+ 'DE':['德國','Germany','Frankfurt','法兰克福','法蘭克福','Berlin','柏林'],
+ 'GB':['英國','United Kingdom','Britain','London','伦敦','倫敦'],
+ 'CA':['Canada','Toronto','多伦多','多倫多','Vancouver','温哥华','溫哥華'],
+ 'AU':['Australia','Sydney','悉尼','Melbourne','墨尔本','墨爾本'],
+ 'FR':['法國','France','Paris','巴黎'], 'CN':['中國','China','Beijing','北京','Shanghai','上海','Guangzhou','广州','廣州','Shenzhen','深圳'],
+ 'MO':['澳門','Macao','Macau'], 'NL':['Netherlands','Holland','Amsterdam','阿姆斯特丹'],
+ 'RU':['俄羅斯','Russia','Moscow','莫斯科'], 'IN':['India','Mumbai','孟买','孟買','New Delhi','新德里'],
+ 'TR':['Turkey','Türkiye','Istanbul','伊斯坦布尔','伊斯坦布爾'], 'CH':['Switzerland','Zurich','苏黎世','蘇黎世'],
+ 'SE':['Sweden','Stockholm','斯德哥尔摩','斯德哥爾摩'], 'FI':['Finland','Helsinki','赫尔辛基','赫爾辛基'],
+ 'NO':['Norway','Oslo','奥斯陆','奧斯陸'], 'IT':['Italy','Milan','米兰','米蘭'],
+ 'ES':['Spain','Madrid','马德里','馬德里'], 'BR':['Brazil','São Paulo','Sao Paulo','圣保罗','聖保羅'],
+ 'MY':['馬來西亞','Malaysia','Kuala Lumpur','吉隆坡'], 'TH':['Thailand','Bangkok','曼谷'],
+ 'VN':['Vietnam','Hanoi','河内','河內'], 'PH':['菲律賓','Philippines','Manila','马尼拉','馬尼拉'],
+ 'ID':['Indonesia','Jakarta','雅加达','雅加達'], 'NZ':['新西蘭','New Zealand','Auckland','奥克兰','奧克蘭'],
+ 'AE':['阿聯酋','United Arab Emirates','Dubai','迪拜'], 'ZA':['South Africa','Johannesburg','约翰内斯堡','約翰內斯堡'],
+ 'PL':['Poland','Warsaw','华沙','華沙'], 'IE':['愛爾蘭','Ireland','Dublin','都柏林'],
+ 'IL':['Israel','Tel Aviv','特拉维夫','特拉維夫'], 'UA':['烏克蘭','Ukraine','Kyiv','基辅','基輔'],
+ 'AR':['Argentina','Buenos Aires','布宜诺斯艾利斯'], 'MX':['Mexico','墨西哥城','Mexico City'],
+ 'PT':['Portugal','Lisbon','里斯本'], 'PK':['Pakistan'],'SA':['Saudi Arabia'], 'IS':['冰島','Iceland'],
+ 'AT':['奧地利','Austria','Vienna','维也纳','維也納'], 'BE':['Belgium','Brussels','布鲁塞尔','布魯塞爾'],
+ 'DK':['丹麥','Denmark','Copenhagen','哥本哈根'], 'CZ':['Czechia','Czech Republic','Prague','布拉格'],
+ 'HU':['Hungary','Budapest','布达佩斯','布達佩斯'], 'RO':['羅馬尼亞','Romania'], 'GR':['希臘','Greece'],
+ 'LU':['盧森堡','Luxembourg'], 'CL':['Chile'], 'CO':['哥倫比亞','Colombia'],
+ 'PE':['秘魯','Peru'], 'EG':['Egypt'],'NG':['尼日利亞','Nigeria'], 'BD':['孟加拉國','Bangladesh'],
+}
+WORD_ALIASES = {'Netflix':['Netflix','奈飞','奈飛'], 'Disney+':['Disney+','Disney Plus','Disney'],
  'AI':['AI'], 'OpenAI':['OpenAI'], 'Claude':['Claude'], '解锁':['解锁','解鎖']}
+
+
+def region_patterns():
+    result=[]
+    for code in COUNTRIES:
+        if code=='UK':continue
+        pattern=r'(?<![A-Za-z])'+code+r'(?![A-Za-z])'
+        if code in {'IN','NO','IS','AT','BE','IT','MY'}:pattern=r'(?:\[|【)'+code+r'(?=[\s\d_-]|\])'
+        result.append((code,re.compile(pattern,0 if code in {'IN','NO','IS','AT','BE','IT','MY'} else re.I)))
+        aliases=set([COUNTRIES[code]]+ALIASES.get(code,[])+(['UK'] if code=='GB' else []))
+        patterns=[]
+        for alias in sorted(aliases,key=len,reverse=True):
+            patterns.append((r'(?<![A-Za-z])' if alias[0].isascii() and alias[0].isalpha() else '')+re.escape(alias)+(r'(?![A-Za-z])' if alias[-1].isascii() and alias[-1].isalpha() else ''))
+        result.append((code,re.compile('|'.join(patterns),re.I)))
+    return result
+
+REGION_PATTERNS=region_patterns()
+FLAG=re.compile(r'[\U0001F1E6-\U0001F1FF]{2}')
 
 def validate_rule(rule):
     if not isinstance(rule,dict) or rule.get('mode')!='smart' or set(rule)-{'mode','version','keep_multiplier','keep_words'}:
@@ -34,18 +82,15 @@ def parse_name(name,rule):
     if not isinstance(name,str) or len(name)>512 or any(ord(c)<32 or ord(c)==127 for c in name):
         raise RenameError('原名称须为最多512字符且不含控制字符的文本。')
     text=unicodedata.normalize('NFKC',name)
-    signals=[]
-    for code in REGIONS:
-        if code=='UK': continue
-        # IN/NO require uppercase, delimited structured tokens, not ordinary words.
-        flags=0 if code in {'IN','NO'} else re.I
-        pattern=r'(?<![A-Za-z])'+code+r'(?![A-Za-z])'
-        if code in {'IN','NO'}: pattern=r'(?:\[|【)'+code+r'(?=[\s\d_-]|\])'
-        spans=[m.span() for m in re.finditer(pattern,text,flags)]
-        for alias in [REGIONS[code]]+ALIASES.get(code,[]):
-            spans += [m.span() for m in re.finditer(literal_pattern(alias),text,re.I)]
-        if code=='GB': spans += [m.span() for m in re.finditer(r'(?<![A-Za-z])UK(?![A-Za-z])',text,re.I)]
-        if spans: signals.append((code,spans))
+    evidence={}
+    for code,pattern in REGION_PATTERNS:
+        spans=[m.span() for m in pattern.finditer(text)]
+        if spans:evidence.setdefault(code,[]).extend(spans)
+    for match in FLAG.finditer(text):
+        code=''.join(chr(ord(c)-0x1F1E6+65) for c in match[0])
+        if code in COUNTRIES and code != 'UK':
+            evidence.setdefault(code,[]).append(match.span())
+    signals=list(evidence.items())
     result={'region':None,'number':None,'number_source':'automatic','warnings':[], 'suffix':''}
     if len(signals)!=1:
         result['warnings']=['多个地区' if signals else '未识别地区，保留原名']
@@ -55,6 +100,11 @@ def parse_name(name,rule):
     masked=text
     for pattern in [r'\b(?:hy2|hysteria2|tls\s*1[.]3|ipv[46])\b',r'\b\d{1,3}(?:\.\d{1,3}){3}\b',r'\b20\d\d[-/.]\d\d?[-/.]\d\d?\b',r'(?i)(?:x|×)\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:倍|[GMK]bps|[GMK]B/s)',r':\d{2,5}\b',r'(?:port|端口)\s*[:：=]?\s*\d{1,5}\b',r'\b(?:tls|http|quic|hy|hysteria|vless|vmess)\s*\d+(?:\.\d+)*\b']:
         masked=re.sub(pattern,lambda m:' '*len(m[0]),masked,flags=re.I)
+    # Selected literal labels may contain numbers; they are labels, not route IDs.
+    for selected in rule.get('keep_words',[]):
+        canonical='Disney+' if selected in {'Disney','Disney Plus'} else selected
+        for alias in WORD_ALIASES.get(canonical,[canonical]):
+            masked=re.sub(literal_pattern(alias),lambda m:' '*len(m[0]),masked,flags=re.I)
     candidates=[]
     for start,end in spans:
         m=re.match(r'[\s_\-:]*([0-9]{1,6})(?![0-9.])',masked[end:])
@@ -75,7 +125,8 @@ def parse_name(name,rule):
     if rule.get('keep_multiplier'):
         if len(multipliers)==1: suffix.append('x'+(lambda v: v.rstrip('0').rstrip('.') if '.' in v else v)(format(next(iter(multipliers)),'f')))
         elif len(multipliers)>1: result['warnings'].append('倍率冲突，已省略')
-    for word in rule.get('keep_words',[]):
+    for selected in rule.get('keep_words',[]):
+        word='Disney+' if selected in {'Disney','Disney Plus'} else selected
         aliases=sorted(WORD_ALIASES.get(word,[word]),key=len,reverse=True)
         matches=[m for alias in aliases for m in re.finditer(literal_pattern(alias),text,re.I)]
         # Skip qualified/negative claims instead of converting them into positive labels.
@@ -93,7 +144,7 @@ def allocate(records,rule,key):
         identity=json.dumps(record['identity'],sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()
         rows.append({'before':record['name'],**info,'after':record['name'], '_id':hmac.new(key,identity,hashlib.sha256).digest(), '_writable':record.get('writable',True)})
     reserved={r['before'] for r in rows if not r['region'] or not r['_writable']}
-    used={code:set() for code in REGIONS}
+    used={code:set() for code in COUNTRIES}
     # Reserve every original number before allocating any missing/duplicate number.
     for row in rows:
         if row['region'] and row['number'] is not None: used[row['region']].add(int(row['number']))
@@ -104,7 +155,7 @@ def allocate(records,rule,key):
         code=row['region']
         if not code:continue
         number=row['number']; suffix=(' '+row['suffix']) if row['suffix'] else ''
-        def display(n):return REGIONS[code]+' '+str(n).zfill(2)+suffix
+        def display(n):return COUNTRIES[code]+' '+str(n).zfill(2)+suffix
         slot=(code,int(number)) if number is not None else None
         if number is None or slot in assigned or display(number) in reserved:
             n=1

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import threading
 import time
 from urllib.parse import urlsplit, unquote, quote, parse_qsl, urlencode
@@ -17,8 +18,19 @@ from smart_names import allocate
 
 def name_key():
     path=Path(os.environ.get('OMNISUB_NAME_KEY_FILE',str(Path(os.environ.get('OMNISUB_RULES_DB','/state/rules.sqlite3')).parent/'name-key')))
-    path.parent.mkdir(parents=True,exist_ok=True)
+    def read_existing():
+        fd=os.open(path,os.O_RDONLY|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_NONBLOCK',0))
+        with os.fdopen(fd,'rb') as f:
+            info=os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                raise RenameError('节点身份密钥必须是仅所有者可读写的普通文件。')
+            value=f.read(33)
+        if len(value)!=32:raise RenameError('节点身份密钥须为32字节，不能重新生成已有密钥。')
+        return value
     try:
+        try:return read_existing()
+        except FileNotFoundError:pass
+        path.parent.mkdir(parents=True,exist_ok=True)
         # Exclusive creation publishes a full key atomically through a hard link.
         tmp=path.with_name(path.name+'.'+secrets.token_hex(12))
         fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
@@ -27,9 +39,7 @@ def name_key():
             try:os.link(tmp,path)
             except FileExistsError:pass
         finally:tmp.unlink(missing_ok=True)
-        value=path.read_bytes()
-        if len(value)!=32:raise RenameError('节点身份密钥须为32字节，不能重新生成已有密钥。')
-        return value
+        return read_existing()
     except OSError as e:raise RenameError('无法读取或持久化节点身份密钥。') from e
 
 
