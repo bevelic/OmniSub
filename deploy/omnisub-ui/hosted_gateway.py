@@ -91,6 +91,22 @@ def source_address(url):
     return p, port
 
 
+def colocated_feed_ip(p, initial_scheme, hop):
+    """One operator-pinned public m-ui vhost, limited to its Clash feed route."""
+    host, _, address = os.getenv("OMNISUB_MUI_FEED_ORIGIN", "").partition("=")
+    if not host or p.hostname.lower().rstrip(".") != host:
+        return None
+    check(re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*", host)
+          and p.netloc.lower() in {host, host + ":443"}
+          and hop == 0 and initial_scheme == "https" and not p.fragment
+          and re.fullmatch(r"/sub/[A-Za-z0-9_-]{16,128}", p.path)
+          and p.query == "format=clash", "请直接使用此订阅站点的 HTTPS Clash 订阅链接。")
+    try:
+        return ipaddress.ip_address(address)
+    except ValueError:
+        raise InputError("此订阅站点的部署地址无效。") from None
+
+
 def remote(url):
     # Promote only the user-supplied URL. Redirects must independently use HTTPS.
     initial, port = source_address(url)
@@ -98,17 +114,22 @@ def remote(url):
         check(port in (None, 80), "HTTP 来源仅支持默认端口 80，本站会通过 HTTPS（443）读取。")
         host = initial.netloc if port is None else initial.netloc.rsplit(":", 1)[0]
         url = initial._replace(scheme="https", netloc=host, fragment="").geturl()
-    for _ in range(3):
+    for hop in range(3):
         p, port = source_address(url)
         check(p.scheme == "https" and port in (443, None)
-              and p.hostname.lower().rstrip(".") != os.environ["PUBLIC_HOST"],
+              and p.hostname.lower().rstrip(".") != os.environ["PUBLIC_HOST"].lower().rstrip("."),
               "订阅来源必须是其他站点的公开 HTTPS 地址（443 端口）。")
+        feed_ip = colocated_feed_ip(p, initial.scheme, hop)
         addresses = [x[4][0] for x in socket.getaddrinfo(p.hostname, 443, type=socket.SOCK_STREAM)]
         for addr in addresses:
             ip = ipaddress.ip_address(addr)
             check(ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local)
                   and not (ip.version == 6 and (ip.ipv4_mapped or ip.sixtofour or ip.teredo
-                      or ip in ipaddress.ip_network("64:ff9b::/96"))) and addr not in blocked, "来源不能指向内网或本机。")
+                      or ip in ipaddress.ip_network("64:ff9b::/96"))), "来源不能指向内网或本机。")
+            if feed_ip is not None:
+                check(ip == feed_ip, "订阅站点地址与部署设置不符。")
+            else:
+                check(addr not in blocked, "来源不能指向内网或本机。")
         check(addresses, "订阅来源没有公网地址。")
         conn = http.client.HTTPSConnection(p.hostname, timeout=6, context=ssl.create_default_context())
         conn._create_connection = lambda _, timeout, source_address=None: socket.create_connection((addresses[0], 443), timeout)
@@ -117,6 +138,7 @@ def remote(url):
                          headers={"User-Agent":"clash.meta (OmniSub)", "Accept-Encoding":"identity"})
             r = conn.getresponse()
             if r.status in (301, 302, 303, 307, 308):
+                check(feed_ip is None, "此订阅站点不接受跳转，请使用原始订阅链接。")
                 url = urljoin(url, r.getheader("Location", "")); continue
             check(r.status == 200, "订阅来源未返回可用内容。")
             data = r.read(LIMIT + 1)

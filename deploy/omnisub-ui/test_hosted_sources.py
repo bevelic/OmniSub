@@ -81,6 +81,64 @@ class HostedSourcesTest(unittest.TestCase):
         self.plain.assert_not_called()
 
 
+class ColocatedFeedTest(unittest.TestCase):
+    host = "feed.example.org"
+    ip = "93.184.216.34"
+    route = "/sub/fixture_0123456789abcdef?format=clash"
+
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, PUBLIC_HOST="converter.example.org",
+                                     OMNISUB_MUI_FEED_ORIGIN=self.host+"="+self.ip))
+        self.enterContext(patch.object(gw, "blocked", {self.ip}))
+        self.dns = self.enterContext(patch.object(gw.socket, "getaddrinfo"))
+        self.resolve(self.ip)
+        self.tls = self.enterContext(patch.object(gw.http.client, "HTTPSConnection"))
+        self.res = self.tls.return_value.getresponse.return_value
+        self.res.status = 200
+        self.res.read.return_value = NODE.encode()
+        self.url = "https://"+self.host+self.route
+
+    def resolve(self, *ips):
+        self.dns.return_value = [(0, 0, 0, "", (ip, 443)) for ip in ips]
+
+    def test_pinned_public_feed(self):
+        with patch.object(gw.socket, "create_connection") as connect:
+            self.assertEqual(gw.remote(self.url), NODE)
+            self.tls.return_value._create_connection(("ignored", 80), 6)
+            connect.assert_called_once_with((self.ip,443),6)
+        self.assertEqual(self.tls.call_args.args,(self.host,))
+        self.assertTrue(self.tls.call_args.kwargs["context"].check_hostname)
+        self.assertEqual(self.tls.return_value.request.call_args.args, ("GET",self.route))
+
+    def test_only_clash_feed_route_and_exact_authority(self):
+        for url in ("http://"+self.host+self.route, "https://other."+self.host+self.route,
+                    "https://"+self.ip+self.route, "https://converter.example.org"+self.route,
+                    self.url.replace("/sub/", "/admin/"), self.url.replace("/sub/", "/sub/../"),
+                    self.url.replace("_", "%2F"), self.url+"&next=elsewhere", self.url+"#fragment"):
+            with self.subTest(url=url), self.assertRaises(gw.InputError): gw.remote(url)
+        self.tls.assert_not_called()
+
+    def test_unsafe_mixed_or_changed_dns_and_missing_configuration(self):
+        for other in ("127.0.0.1","10.10.0.1","169.254.1.1","::1","::ffff:10.0.0.1","8.8.8.8"):
+            self.resolve(self.ip,other)
+            with self.subTest(other=other), self.assertRaises(gw.InputError): gw.remote(self.url)
+        for pin in ("",self.host+"=invalid",self.host+"=127.0.0.1",self.host+"=::1"):
+            self.resolve(pin.split("=")[-1] if pin.endswith(("127.0.0.1","::1")) else self.ip)
+            with self.subTest(pin=pin),patch.dict(os.environ, OMNISUB_MUI_FEED_ORIGIN=pin),self.assertRaises(gw.InputError):
+                gw.remote(self.url)
+        self.tls.assert_not_called()
+
+    def test_no_redirects_from_or_into_exception(self):
+        self.res.status=302
+        self.res.getheader.return_value="https://other.example.org/files"
+        with self.assertRaises(gw.InputError): gw.remote(self.url)
+        self.assertEqual(self.tls.call_count,1)
+        self.res.getheader.return_value=self.url
+        self.resolve("8.8.8.8")
+        with self.assertRaises(gw.InputError): gw.remote("https://outer.example.org/feed")
+        self.assertEqual(self.tls.call_count,2)
+
+
 class HoppingSourcesTest(unittest.TestCase):
     node = {"type":"hysteria2", "name":"Example", "server":"node.example.org",
             "password":"fixture", "ports":"15000-15100,24443"}
