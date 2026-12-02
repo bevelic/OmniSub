@@ -134,3 +134,51 @@ class LockedNamesTest(unittest.TestCase):
     def test_unknown_engine_mutation_fails_closed(self):
         with self.assertRaisesRegex(gw.InputError,'改写'):
             gw.restore_locked('clash',yaml.safe_dump({'proxies':[dict(name='OmniSubLocked0000 2')]}).encode(),{'OmniSubLocked0000':LOCK})
+
+    def test_restored_sort_uses_real_labels_and_type_precedence(self):
+        names=['Z 🔒','A 🔒','Middle','[Trojan] B 🔒']
+        d=dict(target='clash',template='default',sources=source(names),list=True,options=dict(sort=True,append_type=True))
+        with patch.object(gw,'request_engine',side_effect=engine):
+            raw,_=gw.build(d)
+        self.assertEqual(exported_names('clash',raw,gw.ini_sections),['A 🔒','[Trojan] Middle','Z 🔒','[Trojan] B 🔒'])
+        for target,raw in [
+            ('singbox',json.dumps({'outbounds':[dict(tag=n,server='n.example.org') for n in names]+[dict(tag='group',outbounds=['DIRECT']+names)]}).encode()),
+            ('surge',('[Proxy]\n'+'\n'.join(n+' = trojan, node, 443' for n in names)+'\n[Proxy Group]\ngroup = select, DIRECT, '+', '.join(names)+'\n').encode()),
+            ('trojan',base64.b64encode('\n'.join('trojan://x@node:443#'+quote(n) for n in names).encode()))]:
+            result=gw.sort_restored(target,raw,names,set(n for n in names if '🔒' in n),{})
+            if target=='singbox': actual=[n['tag'] for n in json.loads(result)['outbounds'] if n.get('server')]
+            elif target=='surge':actual=[line.partition(' = ')[0] for line in result.decode().splitlines() if ' = trojan' in line]
+            else:actual=exported_names(target,result,gw.ini_sections)
+            self.assertEqual(actual,sorted(names))
+            if target=='singbox':self.assertEqual(json.loads(result)['outbounds'][-1]['outbounds'],['DIRECT']+sorted(names))
+            if target=='surge':self.assertIn('group = select, DIRECT, '+', '.join(sorted(names)),result.decode())
+
+    def test_completely_lost_protection_and_flag_change_rejected(self):
+        for opts in [{},{'append_type':True}]:
+            d=dict(target='clash',template='default',sources=source([LOCK]),list=True,options=opts)
+            with patch.object(gw,'request_engine',return_value=source(['unrelated']).encode()),self.assertRaises(gw.InputError):
+                gw.build(d)
+        # Exact preservation is stricter than the display matcher's flag stripping.
+        d=dict(target='clash',template='default',sources=source(['🇯🇵 '+LOCK]),list=True,options={'remove_emoji':True})
+        with patch.object(gw,'request_engine',return_value=source([LOCK]).encode()),self.assertRaisesRegex(gw.InputError,'受保护'):
+            gw.build(d)
+
+    def test_dialer_reference_follows_protected_and_ordinary_renames(self):
+        original=yaml.safe_load(source([LOCK,'SourceB Tokyo02']))
+        original['proxies'][0]['dialer-proxy']='SourceB Tokyo02'
+        original['proxies'][1]['dialer-proxy']=LOCK
+        # Exercise each direction independently; a cycle is not a valid config.
+        for index in [0,1]:
+            doc=json.loads(json.dumps(original))
+            del doc['proxies'][1-index]['dialer-proxy']
+            d=dict(target='clash',template='default',sources=yaml.safe_dump(doc),list=True,options=dict(rename_rule=dict(mode='literal',find='SourceB',replace='Changed')))
+            def keep_nodes(params):
+                nodes=[]
+                for part in params['url'].split('|'):
+                    nodes.extend(yaml.safe_load(base64.b64decode(part.partition(',')[2]))['proxies'])
+                ref=nodes[index]['dialer-proxy']
+                self.assertIn(ref,[n['name'] for n in nodes])
+                return yaml.safe_dump({'proxies':nodes}).encode()
+            with patch.object(gw,'request_engine',side_effect=keep_nodes):raw,_=gw.build(d)
+            nodes=yaml.safe_load(raw)['proxies']
+            self.assertEqual(nodes[index]['dialer-proxy'],nodes[1-index]['name'])

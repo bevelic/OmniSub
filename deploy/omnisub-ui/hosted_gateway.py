@@ -568,8 +568,27 @@ def prepare_parts(d, originals):
                 _, writers = unpack(parts)
                 parts = write_names(parts, writers, [{**r, "changed": r["before"] != r["after"]} for r in rows], d["target"])
         if rule: rename_names(rule, [r["name"] for r in before])
+    if any(locked_name(r["before"]) for r in rows):
+        parts = rewrite_dialers(parts, {r["before"]:r["after"] for r in rows})
     return parts, total, auth, rows
 
+
+
+def rewrite_dialers(parts, mapping):
+    """YAML node references must follow names through both rename and shielding."""
+    out = list(parts)
+    for i, part in enumerate(parts):
+        if not part.startswith('data:'): continue
+        doc = yaml.safe_load(b64(part.partition(',')[2]))
+        changed = False
+        for node in doc['proxies']:
+            ref = node.get('dialer-proxy')
+            if ref in mapping and mapping[ref] != ref:
+                node['dialer-proxy'] = mapping[ref]
+                changed = True
+        if changed:
+            out[i] = 'data:text/plain;base64,' + base64.b64encode(yaml.safe_dump(doc,allow_unicode=True).encode()).decode()
+    return out
 
 
 def protect_locked(parts, target):
@@ -592,7 +611,7 @@ def protect_locked(parts, target):
             rows.append(dict(after=token, changed=True))
         else:
             rows.append(dict(after=name, changed=False))
-    return (write_names(parts, writers, rows, target), mapping) if mapping else (parts, {})
+    return (rewrite_dialers(write_names(parts, writers, rows, target), {name:token for token,name in mapping.items()}), mapping) if mapping else (parts, {})
 
 
 def restore_locked(target, raw, mapping):
@@ -630,6 +649,71 @@ def restore_locked(target, raw, mapping):
     records, writers = unpack(links)
     rows = [dict(after=label(r['name']), changed=label(r['name']) != r['name']) for r in records]
     return base64.b64encode('\n'.join(write_names(links, writers, rows, target)).encode())
+
+def sort_restored(target, raw, names, locked, opts):
+    """Mirror the engine's stable Remark sort, which precedes type decoration."""
+    def key(name):
+        return _TYPE_PREFIX.sub('', name, count=1) if opts.get('append_type') and name not in locked else name
+    known = set(names)
+    def refs(values):
+        # Keep builtin/group slots in place; sort only actual node references.
+        ordered = iter(sorted((n for n in values if n in known), key=key))
+        return [next(ordered) if n in known else n for n in values]
+    def nodes(values, field):
+        ordered = iter(sorted((n for n in values if n.get(field) in known), key=lambda n:key(n[field])))
+        return [next(ordered) if n.get(field) in known else n for n in values]
+    if target in yaml_targets:
+        doc = yaml.safe_load(raw)
+        doc['proxies'] = nodes(doc.get('proxies',[]), 'name')
+        for group in doc.get('proxy-groups',[]):
+            if isinstance(group.get('proxies'),list):group['proxies'] = refs(group['proxies'])
+        return yaml.safe_dump(doc,allow_unicode=True,sort_keys=False).encode()
+    if target == 'singbox':
+        doc = json.loads(raw)
+        for field in ('outbounds','endpoints'):
+            if field in doc:doc[field] = nodes(doc[field], 'tag')
+        for row in doc.get('outbounds',[]):
+            if isinstance(row.get('outbounds'),list):row['outbounds'] = refs(row['outbounds'])
+        return json.dumps(doc,ensure_ascii=False).encode()
+    if target in {'ssd','sssub'}:
+        doc = json.loads(b64(raw[6:].decode())) if target == 'ssd' else json.loads(raw)
+        values = doc if isinstance(doc,list) else doc['servers']
+        ordered = sorted(values,key=lambda n:key(n.get('remarks',n.get('name',''))))
+        if isinstance(doc,list):doc = ordered
+        else:doc['servers'] = ordered
+        result = json.dumps(doc,ensure_ascii=False).encode()
+        return b'ssd://' + base64.b64encode(result) if target == 'ssd' else result
+    if target in ini_sections:
+        text = raw.decode()
+        section = re.search(r'^\['+re.escape(ini_sections[target])+r'\]\s*\n(.*?)(?=^\[|\Z)',text,re.M|re.I|re.S)
+        check(section is not None, '无法核对受保护节点的排序。')
+        lines = section[1].splitlines(keepends=True)
+        def line_name(line):
+            if target == 'quanx':
+                match = re.search(r'(?:^|,)\s*tag\s*=\s*(.*?)(?:,|$)',line)
+                return match[1].strip() if match else ''
+            if target == 'mellow':return line.partition(',')[0].strip()
+            return line.partition('=')[0].strip()
+        ordered = iter(sorted((line for line in lines if line_name(line) in known), key=lambda line:key(line_name(line))))
+        result = ''.join(next(ordered).rstrip('\r\n')+'\n' if line_name(line) in known else line for line in lines)
+        text = text[:section.start(1)] + result + text[section.end(1):]
+        # INI names with commas were rejected before conversion, so splitting
+        # reference fields cannot split a protected name.
+        def sort_group(match):
+            fields = match[2].split(',')
+            values = [field.strip() for field in fields]
+            reordered = values[:1] + refs(values[1:])
+            return match[1] + ', '.join(reordered)
+        groups = re.search(r'^\[Proxy Group\]\s*\n(.*?)(?=^\[|\Z)',text,re.M|re.I|re.S)
+        if groups:
+            content = re.sub(r'^(\s*[^=\n]+\s*=\s*)([^\n]+)',sort_group,groups[1],flags=re.M)
+            text = text[:groups.start(1)] + content + text[groups.end(1):]
+        return text.encode()
+    links = b64(raw.decode().strip()).decode().splitlines()
+    records,_ = unpack(links)
+    ordered = sorted(zip(records,links), key=lambda item:key(item[0]['name']))
+    return base64.b64encode('\n'.join(line for _,line in ordered).encode())
+
 
 _TYPE_PREFIX = re.compile(r"^\[(?:SS|SSR|VMess|Trojan|Snell|HTTP|HTTPS|SOCKS5|WireGuard|Vless|Hysteria2?|Tuic|AnyTLS|Naive|Mieru|Unknown)\] ", re.I)
 _FLAG_PREFIX = re.compile(r"^(?:[\U0001F1E6-\U0001F1FF]{2}\s*)+")
@@ -852,6 +936,10 @@ def _build(d, originals, preview=False, protocols=None):
         check(len(final_names) == total, "无法逐项核对目标导出的节点名称，已停止生成。")
         check(all(isinstance(n, str) and n.strip() for n in final_names), "目标格式没有可展示的节点名称，无法完整预览。")
         check(len(set(final_names)) == len(final_names), "目标导出存在重复名称，已停止生成。")
+        if locked:
+            final_counts = Counter(final_names)
+            check(all(final_counts[name] == 1 for name in locked.values()),
+                  "转换器未完整保留受保护节点名称，已停止生成。")
         # Match by name when unchanged; engine sort/emoji/type overlays may reorder.
         check(isinstance(preview_rows,list) and len(preview_rows)==total, "无法完整核对改名前名称，已停止生成以保留模板分组。")
         generated = [r["after"] for r in preview_rows]
@@ -864,6 +952,8 @@ def _build(d, originals, preview=False, protocols=None):
             check(overlays, "目标导出改写了节点名称，无法核对一一对应关系，请更换目标或名称。")
             match_display(preview_rows, final_names, opts)
         for row in preview_rows: row["changed"] = row["before"] != row["after"]
+    if locked and d.get("options", {}).get("sort"):
+        raw = sort_restored(t, raw, final_names, set(locked.values()), d.get("options", {}))
     if site_output and (deferred_profile.get("format",1) == 2 or public_routes):
         try:
             if preserve_membership:
