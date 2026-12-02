@@ -539,7 +539,8 @@ def build(d, originals=None, preview=False):
     smart = d.get("options", {}).get("rename_rule", {}).get("mode") == "smart"
     profile = center.site_profile(d['template']) if d.get('template','').startswith('site-') else None
     name_options = {'rename_rule','rename','emoji','add_emoji','remove_emoji','append_type'}
-    preserve_membership = bool(profile and profile.get('format',1) == 2 and name_options.intersection(d.get('options',{})))
+    public_routes = bool(profile and site_profiles.has_site_routes(profile))
+    preserve_membership = public_routes or bool(profile and profile.get('format',1) == 2 and name_options.intersection(d.get('options',{})))
     if smart or originals is not None or preview or preserve_membership:
         originals = materialize(d) if originals is None else originals
         parts, total, auth, preview_rows = prepare_parts(d, originals)
@@ -598,7 +599,7 @@ def build(d, originals=None, preview=False):
     if t == "surge":
         raw = b"\n".join(line for line in raw.split(b"\n") if not line.startswith(b"#!MANAGED-CONFIG"))
     deferred_profile = center.site_profile(d["template"]) if site_output else None
-    if site_output and deferred_profile.get("format",1) != 2:
+    if site_output and deferred_profile.get("format",1) != 2 and not public_routes:
         try:
             raw = site_profiles.render(center.site_profile(d["template"]),raw)
         except ValueError as e:
@@ -626,7 +627,7 @@ def build(d, originals=None, preview=False):
             check(overlays, "目标导出改写了节点名称，无法核对一一对应关系，请更换目标或名称。")
             match_display(preview_rows, final_names, opts)
         for row in preview_rows: row["changed"] = row["before"] != row["after"]
-    if site_output and deferred_profile.get("format",1) == 2:
+    if site_output and (deferred_profile.get("format",1) == 2 or public_routes):
         try:
             if preserve_membership:
                 aliases = {row['after']:row['before'] for row in preview_rows}

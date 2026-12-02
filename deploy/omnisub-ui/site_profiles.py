@@ -3,6 +3,7 @@ import copy
 from functools import lru_cache
 import stat
 import private_profile
+from smart_names import parse_name
 import hashlib
 import ipaddress
 import json
@@ -85,8 +86,12 @@ def _validate(profile):
     names = []
     for g in groups:
         require(isinstance(g, dict))
-        require(g.get('type') in ('select', 'url-test'))
-        allowed = {'name', 'type', 'proxies', 'use'} | ({'url', 'interval', 'tolerance', 'lazy'} if g['type'] == 'url-test' else set())
+        routed=g.get('site-routes') == 'us-cn2-dia'
+        require(g.get('type') in ('select', 'url-test') or routed and g.get('type')=='fallback')
+        allowed = {'name', 'type', 'proxies', 'use'} | ({'url', 'interval', 'tolerance', 'lazy'} if g['type'] in ('url-test','fallback') else set()) | ({'site-routes'} if routed else set())
+        if routed:
+            require(g.get('type')=='fallback' and g.get('proxies')==['REJECT'] and 'use' not in g)
+            require(g.get('lazy') is False, '公开线路回退需启用持续健康检查。')
         require(set(g) <= allowed)
         names.append(name(g.get('name')))
         require(g['name'] not in ('DIRECT', 'REJECT', 'input'))
@@ -95,7 +100,7 @@ def _validate(profile):
         require(isinstance(proxies, list) and len(proxies) <= 64)
         require(all(isinstance(x, str) for x in proxies))
         require(len(proxies) == len(set(proxies)) and (proxies or g.get('use')))
-        if g['type'] == 'url-test':
+        if g['type'] in ('url-test','fallback'):
             https(g.get('url'))
             require(type(g.get('interval')) is int and 1 <= g['interval'] <= 86400)
             require('tolerance' not in g or (type(g['tolerance']) is int and 0 <= g['tolerance'] <= 10000))
@@ -204,6 +209,25 @@ def summarize(profile):
     return list(profile['config']['rules'])
 
 
+def has_site_routes(profile):
+    return profile.get('format',1)==1 and any(group.get('site-routes')=='us-cn2-dia' for group in profile.get('config',{}).get('proxy-groups',[]))
+
+
+def us_route_role(label):
+    """Conservative source-label evidence, never a connectivity or carrier claim."""
+    if re.search(r'→|->|=>|转|轉|中继|中繼|入口|出口|落地|(?i:\bvia\b|\brelay\b)',label):
+        return None
+    if parse_name(label,{'mode':'smart','version':'smart-v2'})['region'] != 'US':
+        return None
+    tags=list(re.finditer(r'(?i)(?<![A-Za-z0-9])(?:CN2|DIA)(?![A-Za-z0-9])',label))
+    roles={match[0].upper() for match in tags}
+    if len(roles)!=1:return None
+    for match in tags:
+        if re.search(r'(?i)(?:不支持|不是|非|无|無|not|no|non|without)[ _-]*$',label[:match.start()]) or re.match(r'(?i)[ _-]*(?:不可用|不支持|失效|unavailable|unsupported|disabled|fake)',label[match.end():]):
+            return None
+    return next(iter(roles))
+
+
 def render(profile, raw, *, original_names=None):
     if profile.get('format') == 2:
         return private_profile.render(profile,raw,original_names=original_names)
@@ -224,6 +248,10 @@ def render(profile, raw, *, original_names=None):
                 and not any(ord(ch)<32 or ord(ch)==127 for ch in label), '转换节点名称无效。')
         node_names.append(label)
     require(len(node_names) == len(set(node_names)) and not {'DIRECT', 'REJECT'} & set(node_names), '转换节点名称存在冲突。')
+    if original_names is not None:
+        require(isinstance(original_names,dict) and set(original_names)==set(node_names), '无法完整核对改名前名称，已停止公开线路筛选。')
+        require(all(isinstance(value,str) and 0<len(value)<=512 and not any(ord(char)<32 or ord(char)==127 for char in value) for value in original_names.values()), '改名前名称无效，已停止公开线路筛选。')
+    route_roles={label:us_route_role((original_names or {}).get(label,label)) for label in node_names} if has_site_routes(profile) else {}
     cfg = copy.deepcopy(profile['config'])
     used = set(node_names) | {g['name'] for g in cfg['proxy-groups']} | {'DIRECT', 'REJECT'}
     mapping = {}
@@ -242,7 +270,9 @@ def render(profile, raw, *, original_names=None):
     for g in cfg['proxy-groups']:
         g['name'] = mapping[g['name']]
         refs = [mapping.get(x, x) for x in g.get('proxies', [])]
-        if g.pop('use', None):
+        if g.pop('site-routes',None) == 'us-cn2-dia':
+            refs=[label for role in ('CN2','DIA') for label in node_names if route_roles[label]==role] or ['REJECT']
+        elif g.pop('use', None):
             refs.extend(node_names)
         require(bool(refs), '策略组没有可用成员。')
         g['proxies'] = refs
