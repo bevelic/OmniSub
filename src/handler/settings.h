@@ -19,6 +19,7 @@
 
 #include "config/proxy_provider_direct.h"
 #include "config/proxy_provider_interval.h"
+#include "config/max_allowed_rulesets.h"
 
 inline constexpr char kDefaultStashRuleBase[] = "base/stash.yaml";
 
@@ -140,7 +141,7 @@ struct Settings {
       dashboardAuthLockSeconds = 900;
 
   // limits
-  size_t maxAllowedRulesets = 256, maxAllowedRules = 32768;
+  size_t maxAllowedRulesets = kDefaultMaxAllowedRulesets, maxAllowedRules = 32768;
   bool scriptCleanContext = false;
 
   // cron system
