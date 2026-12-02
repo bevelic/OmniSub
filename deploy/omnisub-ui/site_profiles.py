@@ -3,7 +3,8 @@ import copy
 from functools import lru_cache
 import stat
 import private_profile
-from smart_names import parse_name, ALIASES, AIRPORTS
+import site_egress
+from site_egress import us_route_role
 import hashlib
 import ipaddress
 import json
@@ -88,9 +89,10 @@ def _validate(profile):
         require(isinstance(g, dict))
         routed=g.get('site-routes') == 'us-egress'
         require(g.get('type') in ('select', 'url-test') or routed and g.get('type')=='fallback')
-        allowed = {'name', 'type', 'proxies', 'use'} | ({'url', 'interval', 'tolerance', 'lazy'} if g['type'] in ('url-test','fallback') else set()) | ({'site-routes'} if routed else set())
+        allowed = {'name', 'type', 'proxies', 'use'} | ({'url', 'interval', 'tolerance', 'lazy'} if g['type'] in ('url-test','fallback') else set()) | ({'site-routes','expected-status'} if routed else set())
         if routed:
             require(g.get('type')=='fallback' and g.get('proxies')==['REJECT'] and 'use' not in g)
+            require(g.get('expected-status','204')=='204')
             require(g.get('lazy') is False, '公开线路回退需启用持续健康检查。')
         require(set(g) <= allowed)
         names.append(name(g.get('name')))
@@ -168,7 +170,9 @@ def load(ref):
         st = path.stat()
         require(stat.S_ISREG(st.st_mode), '站点输出模板文件无效。')
         require(st.st_size <= MAX_BYTES, '站点输出模板过大。')
-        return _read(path, ref, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        identity=(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        policy=site_egress.key()
+        return _enforced(path, ref, identity, policy) if policy else _read(path, ref, identity)
     except (OSError, UnicodeError, RecursionError, json.JSONDecodeError):
         raise ValueError('站点输出模板不存在或内容无效。') from None
 
@@ -188,6 +192,10 @@ def _read(path, ref, file_identity):
         return result
     return validate(json.loads(raw, object_pairs_hook=pairs))
 
+
+@lru_cache(maxsize=32)
+def _enforced(path, ref, identity, policy):
+    return validate(site_egress.install(_read(path, ref, identity),policy))
 
 def catalog():
     root = _root()
@@ -210,38 +218,23 @@ def summarize(profile):
 
 
 def has_site_routes(profile):
-    return profile.get('format',1)==1 and any(group.get('site-routes')=='us-egress' for group in profile.get('config',{}).get('proxy-groups',[]))
+    return any(group.get('site-routes')=='us-egress' for group in profile.get('config',{}).get('proxy-groups',[]))
 
 
-_US_GEO = sorted(set(['美国','美國','US','USA','🇺🇸']+ALIASES['US']+AIRPORTS['US']),key=len,reverse=True)
-_US_GEO_RE = '(?:'+'|'.join((r'(?<![A-Za-z])' if token[0].isascii() else '')+re.escape(token)+(r'(?![A-Za-z])' if token[-1].isascii() else '') for token in _US_GEO)+')'
-_FALSE_US = re.compile(r'(?i)(?:非|伪|偽|假|不是|并非|並非|\bnot\b|\bno\b|\bnon\b|\bfake\b|\bpseudo\b)[ _-]*'+_US_GEO_RE)
+def route_fixtures(client):
+    # The provider is configured by deployment, never by a request.
+    import site_egress as route
+    roles,_=route.registry(route.key())
+    configured=os.environ.get('OMNISUB_ROUTE_DONORS','').split(',')
+    require(len(configured)==2,'专用线路来源未设置。')
+    donor=load(configured[1 if client=='stash' else 0])
+    require(donor.get('locked') and donor['targets']==[client],'专用线路来源无效。')
+    fixture=[copy.deepcopy(n) for n in donor['config']['proxies'] if roles.get(route.endpoint(n)) in ('CN2','HK-US')]
+    require(fixture and all(not n.get('dialer-proxy') for n in fixture),'专用线路无效。')
+    return fixture
 
 
-def us_route_role(label):
-    """Conservative original-label evidence; does not prove the physical exit IP."""
-    if _FALSE_US.search(label):return None
-    tags=list(re.finditer(r'(?i)(?<![A-Za-z0-9])(?:CN2|DIA)(?![A-Za-z0-9])',label))
-    roles={match[0].upper() for match in tags}
-    if len(roles)>1:return None
-    for match in tags:
-        if re.search(r'(?i)(?:不支持|不是|非|无|無|not|no|non|without)[ _-]*$',label[:match.start()]) or re.match(r'(?i)[ _-]*(?:不可用|不支持|失效|unavailable|unsupported|disabled|fake)',label[match.end():]):
-            return None
-    # Only this explicit direction is accepted. Replace it with US solely for
-    # detecting additional/conflicting countries, never to rewrite an exported name.
-    forward=r'(?i)(?<![A-Za-z])(?:香港|Hong[ -]?Kong|HK)(?![A-Za-z])\s*(?:入口)?\s*(?:→|->|转|轉|\bto\b)\s*(?:美国|美國|美(?![国國A-Za-z])|United States(?![A-Za-z])|USA?(?![A-Za-z]))\s*(?:出口|落地)?'
-    matches=list(re.finditer(forward,label))
-    if len(matches)>1:return None
-    remaining=re.sub(forward,' US ',label)
-    if re.search(r'→|->|=>|转|轉|返|回|经|經|到|至|中继|中繼|入口|(?i:\bvia\b|\brelay\b|\bto\b)',remaining):
-        return None
-    if parse_name(remaining,{'mode':'smart','version':'smart-v2'})['region'] != 'US':
-        return None
-    if matches:return 'HK-US'
-    return 'CN2' if roles=={'CN2'} else 'AIRPORT-US'
-
-
-def render(profile, raw, *, original_names=None):
+def render(profile, raw, *, original_names=None, client=None, unlock_routes=False):
     if profile.get('format') == 2:
         return private_profile.render(profile,raw,original_names=original_names)
     validate(profile)
@@ -264,7 +257,6 @@ def render(profile, raw, *, original_names=None):
     if original_names is not None:
         require(isinstance(original_names,dict) and set(original_names)==set(node_names), '无法完整核对改名前名称，已停止公开线路筛选。')
         require(all(isinstance(value,str) and 0<len(value)<=512 and not any(ord(char)<32 or ord(char)==127 for char in value) for value in original_names.values()), '改名前名称无效，已停止公开线路筛选。')
-    route_roles={label:us_route_role((original_names or {}).get(label,label)) for label in node_names} if has_site_routes(profile) else {}
     cfg = copy.deepcopy(profile['config'])
     used = set(node_names) | {g['name'] for g in cfg['proxy-groups']} | {'DIRECT', 'REJECT'}
     mapping = {}
@@ -280,11 +272,24 @@ def render(profile, raw, *, original_names=None):
             require(new != old, '无法分配无冲突的策略组名称。')
         mapping[old] = new
         used.add(new)
+    cfg['proxies'] = copy.deepcopy(nodes)
+    dedicated=route_fixtures(client) if unlock_routes else []
+    if dedicated:
+        known={site_egress.endpoint(n) for n in nodes}
+        dedicated=[n for n in dedicated if site_egress.endpoint(n) not in known]
+        for n in dedicated:
+            label=n['name'];suffix=1
+            while label in used:
+                suffix+=1;label=n['name']+' ('+str(suffix)+')'
+            n['name']=label;used.add(label)
+        cfg['proxies']=dedicated+cfg['proxies']
     for g in cfg['proxy-groups']:
         g['name'] = mapping[g['name']]
         refs = [mapping.get(x, x) for x in g.get('proxies', [])]
         if g.pop('site-routes',None) == 'us-egress':
-            refs=[label for role in ('CN2','HK-US','AIRPORT-US') for label in node_names if route_roles[label]==role] or ['REJECT']
+            refs=site_egress.members(dedicated,nodes,original_names)
+            if client=='stash' or profile['targets']==['stash']:
+                g['proxies']=refs;site_egress.tune_stash(g,cfg['proxies']);refs=g['proxies']
         elif g.pop('use', None):
             refs.extend(node_names)
         require(bool(refs), '策略组没有可用成员。')
@@ -295,7 +300,6 @@ def render(profile, raw, *, original_names=None):
         p[action] = mapping.get(p[action], p[action])
         lines.append(','.join(p))
     cfg['rules'] = lines
-    cfg['proxies'] = copy.deepcopy(nodes)
     try:
         output = yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False).encode()
     except (yaml.YAMLError, ValueError, RecursionError):

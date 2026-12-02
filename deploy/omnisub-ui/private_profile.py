@@ -4,6 +4,7 @@ import ipaddress
 import re
 from urllib.parse import urlsplit
 import yaml
+import site_egress
 
 ERROR = '受限模板格式或节点无效。'
 RESERVED = {'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE', 'GLOBAL', 'input'}
@@ -85,7 +86,9 @@ def _validate(profile):
     need(isinstance(groups,list) and 0 < len(groups) <= 128)
     graph = {}
     for group in groups:
-        need(isinstance(group,dict) and set(group) <= {'name','type','proxies','use','filter','exclude-filter','url','interval','tolerance','lazy','timeout','max-failed-times','expected-status','strategy','disable-udp','hidden','icon','empty-fallback'})
+        need(isinstance(group,dict) and set(group) <= {'name','type','proxies','use','filter','exclude-filter','url','interval','tolerance','lazy','timeout','max-failed-times','expected-status','strategy','disable-udp','hidden','icon','empty-fallback','site-routes'})
+        if 'site-routes' in group:
+            need(group['site-routes']=='us-egress' and group.get('type')=='fallback' and group.get('proxies')==['REJECT'] and not group.get('use'))
         key = name(group.get('name'))
         need(key not in RESERVED and key not in graph and key not in fixed, '固定节点与策略组名称冲突。')
         need(group.get('type') in ('select','url-test','fallback','load-balance','relay'))
@@ -207,12 +210,16 @@ def render(profile,raw,original_names=None):
         for original in original_names.values():
             need(isinstance(original,str) and 0 < len(original) <= 512 and not any(ord(c)<32 or ord(c)==127 for c in original),
                  '改名前名称无效，无法安全匹配模板分组。')
-    if profile['targets'] == ['clash'] and original_names is None:
+    routed=any(g.get('site-routes') for g in result['proxy-groups'])
+    if profile['targets'] == ['clash'] and original_names is None and not routed:
         result['proxy-providers'] = {'input':{'type':'inline','payload':copy.deepcopy(incoming)}}
     else:
         result['proxies'] = fixed + copy.deepcopy(incoming)
         for group in result['proxy-groups']:
-            if group.pop('use',None):
+            if group.pop('site-routes',None)=='us-egress':
+                group['proxies']=site_egress.members(fixed,incoming,original_names)
+                if profile['targets']==['stash']:site_egress.tune_stash(group,result['proxies'])
+            elif group.pop('use',None):
                 include = pattern(group.pop('filter',''))
                 exclude = pattern(group.pop('exclude-filter')) if 'exclude-filter' in group else ()
                 source_name=lambda label:(original_names or {}).get(label,label)

@@ -318,6 +318,8 @@ def site_item(c,key,private):
                 display_rules=[] if profile.get('locked') and not private else profiles.summarize(profile),site_profile=True,builtin=True,
                 locked=bool(profile.get('locked')),format=profile.get('format',1),sort_order=profile.get('sort_order',0),
                 is_default=bool(row and row[0]==key),version=1,body=None)
+    if not profile.get('locked') and profiles.has_site_routes(profile) and os.getenv('OMNISUB_ROUTE_DONORS'):
+        result['route_unlock']=True
     if private:
         result.update(revision=0,deleted=False,history=[],draft=None)
     return result

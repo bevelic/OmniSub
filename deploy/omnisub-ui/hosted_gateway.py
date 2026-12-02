@@ -632,9 +632,9 @@ def build(d, originals=None, preview=False):
             if preserve_membership:
                 aliases = {row['after']:row['before'] for row in preview_rows}
                 check(len(aliases)==total, "无法唯一核对改名前名称，已停止生成以保留模板分组。")
-                raw = site_profiles.render(deferred_profile,raw,original_names=aliases)
+                raw = site_profiles.render(deferred_profile,raw,original_names=aliases,**({"client":t, **({"unlock_routes":True} if d.get("private_routes") else {})} if public_routes else {}))
             else:
-                raw = site_profiles.render(deferred_profile,raw)
+                raw = site_profiles.render(deferred_profile,raw,**({"client":t, **({"unlock_routes":True} if d.get("private_routes") else {})} if public_routes else {}))
         except ValueError as e:
             raise InputError(str(e)) from e
     if preview: return raw, written, preview_rows
@@ -675,6 +675,8 @@ def asset(name):
 
 @app.get("/healthz")
 def health():
+    if request.args.get("egress") == "us":
+        return "", 204 if request.headers.get("CF-IPCountry","").upper()=="US" else 403
     c=http.client.HTTPConnection("engine",25500,timeout=2)
     try:
         c.request("GET","/healthz");r=c.getresponse()
@@ -719,9 +721,12 @@ def create():
         payload["template"] = center.preferred_template(payload["target"])
     d = recipe(payload)
     template_epoch = None
-    if d.get("template", "").startswith("site-") and center.site_profile(d["template"]).get("locked"):
+    entry=center.site_profile(d["template"]) if d.get("template","").startswith("site-") else None
+    optional=bool(entry and not entry.get('locked') and site_profiles.has_site_routes(entry) and os.getenv('OMNISUB_ROUTE_DONORS') and template_pin is not None)
+    if entry and (entry.get("locked") or optional):
         center.require(template_pin is not None and template_pin != "", "请提供模板 PIN。",401)
         template_epoch = center.verify_pin(template_pin)
+        if optional:d["private_routes"]=True
     check(os.getenv("OMNISUB_SMART_ENABLED","1")=="1" or d.get("options",{}).get("rename_rule",{}).get("mode")!="smart","本站已暂停新建智能改名。")
     check(action!="preview_sources" or os.getenv("OMNISUB_PREVIEW_ENABLED","1")=="1", "本站已暂停新的整批预览。")
     owner = request.cookies.get("omnisub_preview") or secrets.token_urlsafe(32)
@@ -759,13 +764,15 @@ def feed(token):
             decoded=json.loads(link_seal().decrypt(token.encode()))
             initial=decoded.pop("initial_snapshot", None)
             template_epoch=decoded.pop("template_epoch", None)
+            private_routes=decoded.pop("private_routes",False)
             d=recipe(decoded, archived=True)
+            if private_routes is True:d["private_routes"]=True
         except (InvalidToken,ValueError):return jsonify(error="更新地址无效。"),404
     else:
         q=request.args
         check(set(q)<={"url","target","list","ver"} and all(len(q.getlist(k))==1 for k in q) and q.get("list","false") in {"true","false"}, "转换参数无效。")
         d=recipe({"sources":q.get("url","").replace("|","\n"),"target":q.get("target"),"list":q.get("list")=="true",**({"ver":q["ver"]} if "ver" in q else {})})
-    if d.get("template", "").startswith("site-") and center.site_profile(d["template"]).get("locked"):
+    if d.get("private_routes") or (d.get("template", "").startswith("site-") and center.site_profile(d["template"]).get("locked")):
         check(token and center.pin() and isinstance(template_epoch,str), "受限模板链接未授权或已失效。")
         with center.db() as c:
             check(hmac.compare_digest(template_epoch,center.epoch(c,create=False)), "受限模板链接未授权或已失效。")
