@@ -3,13 +3,28 @@
 import argparse
 import copy
 import json
+import re
 from pathlib import Path
 import sys
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'deploy' / 'omnisub-ui'))
 import site_egress
-from private_profile import pattern
+
+def pattern(value):
+    # Independent acceptance matcher: normalize only reviewed family fragments.
+    class Matcher:
+        def __init__(self, text):
+            self.regex = re.compile(text)
+            body = re.sub(r'^(?:\(\?[aiLmsux]+\))*', '', text)
+            self.lock_family = body.startswith(('^🔒', '^(?!🔒)', '^[^🔒]'))
+
+        def search(self, label):
+            subject = ('🔒 ' + label if self.lock_family and '🔒' in label
+                       and not label.startswith('🔒') else label)
+            return self.regex.search(subject)
+    return tuple(Matcher(fragment) for fragment in value.split('`'))
+
 
 REMOVED = ('external-controller', 'external-controller-tls', 'secret', 'authentication',
            'bind-address', 'port', 'socks-port', 'redir-port', 'tproxy-port', 'external-ui',

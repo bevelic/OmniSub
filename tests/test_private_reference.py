@@ -55,6 +55,19 @@ class Acceptance(unittest.TestCase):
         a['proxy-groups'][0]['proxies'].remove('fixed')
         self.assertIn('explicit_group_members_changed', m.compare(e, a, inline_inputs=True)['differences'])
 
+    def test_lock_family_acceptance_uses_original_names_and_full_regex(self):
+        e = fixture(); a = copy.deepcopy(e)
+        e['proxy-providers'] = {'input': {'url': 'https://source.invalid'}}
+        e['proxy-groups'] = [dict(name='self', type='select', proxies=['fixed'], use=['input'], filter=r'^🔒\s+.*US.*CN2'),
+                             dict(name='airport', type='select', proxies=[], use=['input'], filter=r'^(?!🔒).*US')]
+        a['proxies'] += [dict(name='one'), dict(name='two'), dict(name='three')]
+        a['proxy-groups'] = [dict(name='self', type='select', proxies=['fixed', 'one']),
+                             dict(name='airport', type='select', proxies=['three'])]
+        originals = {'one': 'US CN2 tail 🔒', 'two': 'HK CN2 tail 🔒', 'three': 'US airport'}
+        self.assertTrue(m.compare(e, a, inline_inputs=True, original_names=originals)['passed'])
+        a['proxy-groups'][0]['proxies'].append('two')
+        self.assertIn('proxy_groups_changed', m.compare(e, a, inline_inputs=True, original_names=originals)['differences'])
+
     def test_provider_not_interchangeable(self):
         e = fixture(); a = copy.deepcopy(e)
         e['proxy-providers'] = {'input': {'url': 'https://source.invalid'}}

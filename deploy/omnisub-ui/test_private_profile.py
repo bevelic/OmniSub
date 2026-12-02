@@ -19,6 +19,36 @@ def input_raw(name='Region one'):
 
 
 class PrivateProfileTest(unittest.TestCase):
+    def test_anywhere_lock_family_preserves_full_constraints_and_names(self):
+        labels = ['🔒 US CN2', 'US CN2 🔒', 'US 🔒 backup', 'HK CN2 🔒', 'US airport', 'HK airport']
+        expected_members = [labels[:2], labels[:3], ['US airport'], ['US airport', 'HK airport'], ['US airport']]
+        expressions = [r'^🔒\s+.*US.*CN2', r'^🔒\s+.*US', r'^(?!🔒).*US', r'^[^🔒].*airport', r'^US airport$']
+        raw = yaml.safe_dump({'proxies': [dict(name=n, type='ss', server='input.invalid', port=443, password='opaque') for n in labels]})
+        for target in ('stash', 'clash'):
+            profile = fixture(target)
+            profile['config']['proxy-groups'] = [dict(name='G'+str(i), type='select', use=['input'], filter=f, proxies=[]) for i, f in enumerate(expressions)]
+            profile['config']['rules'] = ['MATCH,G0']
+            result = yaml.safe_load(module.render(profile, raw))
+            self.assertEqual([g['proxies'] for g in result['proxy-groups']], expected_members)
+            self.assertEqual([n['name'] for n in result['proxies'][1:]], labels)
+            self.assertNotIn('proxy-providers', result)
+            self.assertEqual(result['proxies'][0], profile['config']['proxies'][0])
+
+    def test_marker_filter_fragment_priority_exclusion_and_unrelated_regex(self):
+        profile = fixture('stash')
+        labels = ['US tail 🔒', 'HK middle 🔒 CN2', 'US airport']
+        raw = yaml.safe_dump({'proxies': [dict(name=n, type='ss', server='input.invalid', port=443) for n in labels]})
+        group = profile['config']['proxy-groups'][0]
+        group.update(proxies=[], filter=r'^🔒\s+.*HK`^🔒\s+.*US')
+        result = yaml.safe_load(module.render(profile, raw))
+        self.assertEqual(result['proxy-groups'][0]['proxies'], ['HK middle 🔒 CN2', 'US tail 🔒'])
+        group['exclude-filter'] = r'^🔒\s+.*CN2'
+        result = yaml.safe_load(module.render(profile, raw))
+        self.assertEqual(result['proxy-groups'][0]['proxies'], ['US tail 🔒'])
+        group.update(filter=r'^US tail', **{'exclude-filter': 'never-match'})
+        result = yaml.safe_load(module.render(profile, raw))
+        self.assertEqual(result['proxy-groups'][0]['proxies'], ['US tail 🔒'])
+
     def test_clash_preserves_fixed_and_native_groups(self):
         profile=fixture(); before=copy.deepcopy(profile)
         self.assertIs(module.validate(profile),profile)

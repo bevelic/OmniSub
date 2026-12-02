@@ -32,12 +32,36 @@ def https(value):
         raise ValueError(ERROR) from None
 
 
+def marker_expression(expression):
+    flags = re.match(r'^(?:\(\?[aiLmsux]+\))*', expression).group()
+    return expression[len(flags):].startswith(('^🔒', '^(?!🔒)', '^[^🔒]'))
+
+
+class TemplatePattern:
+    def __init__(self, expression):
+        self.compiled = re.compile(expression)
+        self.marker_family = marker_expression(expression)
+
+    def search(self, label):
+        # Keep complete residual expressions, including whitespace and region
+        # constraints. This projection is used for matching only, never output.
+        if self.marker_family and '🔒' in label and not label.startswith('🔒'):
+            label = '🔒 ' + label
+        return self.compiled.search(label)
+
+
+def has_marker_filter(group):
+    return any(marker_expression(fragment)
+               for key in ('filter', 'exclude-filter')
+               for fragment in group.get(key, '').split('`'))
+
+
 def pattern(value):
     need(isinstance(value,str) and len(value) <= 512)
     fragments=value.split('`')
     need(len(fragments)<=16, '模板过滤表达式过多。')
     try:
-        return tuple(re.compile(fragment) for fragment in fragments)
+        return tuple(TemplatePattern(fragment) for fragment in fragments)
     except re.error:
         raise ValueError('模板过滤表达式无效。') from None
 
@@ -211,7 +235,9 @@ def render(profile,raw,original_names=None):
             need(isinstance(original,str) and 0 < len(original) <= 512 and not any(ord(c)<32 or ord(c)==127 for c in original),
                  '改名前名称无效，无法安全匹配模板分组。')
     routed=any(g.get('site-routes') for g in result['proxy-groups'])
-    if profile['targets'] == ['clash'] and original_names is None and not routed:
+    marker_expansion = (any('🔒' in n['name'][1:] for n in incoming)
+                        and any(g.get('use') and has_marker_filter(g) for g in result['proxy-groups']))
+    if profile['targets'] == ['clash'] and original_names is None and not routed and not marker_expansion:
         result['proxy-providers'] = {'input':{'type':'inline','payload':copy.deepcopy(incoming)}}
     else:
         result['proxies'] = fixed + copy.deepcopy(incoming)
