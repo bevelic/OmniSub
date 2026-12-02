@@ -33,8 +33,10 @@ def https(value):
 
 def pattern(value):
     need(isinstance(value,str) and len(value) <= 512)
+    fragments=value.split('`')
+    need(len(fragments)<=16, '模板过滤表达式过多。')
     try:
-        return re.compile(value)
+        return tuple(re.compile(fragment) for fragment in fragments)
     except re.error:
         raise ValueError('模板过滤表达式无效。') from None
 
@@ -167,7 +169,7 @@ def validate(profile):
         raise ValueError(ERROR) from None
     except ValueError as error:
         # Only our fixed messages may escape: ipaddress errors include raw values.
-        if str(error) in (ERROR,'节点名称重复或使用保留名称。','固定节点与策略组名称冲突。','模板过滤表达式无效。','模板策略组存在循环引用。','模板策略组存在悬空引用。','模板规则需以唯一 MATCH 结尾。','模板引用了不存在的规则集。','模板规则存在悬空策略引用。'):
+        if str(error) in (ERROR,'节点名称重复或使用保留名称。','固定节点与策略组名称冲突。','模板过滤表达式无效。','模板过滤表达式过多。','模板策略组存在循环引用。','模板策略组存在悬空引用。','模板规则需以唯一 MATCH 结尾。','模板引用了不存在的规则集。','模板规则存在悬空策略引用。'):
             raise
         raise ValueError(ERROR) from None
 
@@ -212,12 +214,20 @@ def render(profile,raw,original_names=None):
         for group in result['proxy-groups']:
             if group.pop('use',None):
                 include = pattern(group.pop('filter',''))
-                exclude = pattern(group.pop('exclude-filter')) if 'exclude-filter' in group else None
-                matched = [node['name'] for node in incoming if include.search((original_names or {}).get(node['name'],node['name'])) and not (exclude and exclude.search((original_names or {}).get(node['name'],node['name'])))]
-                explicit = group.get('proxies',[])
-                # Preserve explicit candidate order; REJECT is a final empty-group fallback.
-                candidates = [ref for ref in explicit if ref != 'REJECT'] + matched
-                group['proxies'] = list(dict.fromkeys(candidates)) or ['REJECT']
+                exclude = pattern(group.pop('exclude-filter')) if 'exclude-filter' in group else ()
+                source_name=lambda label:(original_names or {}).get(label,label)
+                explicit=group.get('proxies',[])
+                imported=[]
+                # Mihomo GroupBase.GetProxies visits filter fragments first, then
+                # provider nodes, and keeps the first occurrence of each name.
+                for expression in include:
+                    imported.extend(node['name'] for node in incoming if expression.search(source_name(node['name'])))
+                assembled=list(dict.fromkeys(explicit+imported))
+                if explicit and len(include)>1:
+                    ordered=[label for expression in include for label in assembled if expression.search(source_name(label))]
+                    assembled=list(dict.fromkeys(ordered+assembled))
+                candidates=[label for label in assembled if label!='REJECT' and not any(expression.search(source_name(label)) for expression in exclude)]
+                group['proxies']=candidates or ['REJECT']
     output = yaml.safe_dump(result,allow_unicode=True,sort_keys=False).encode()
     need(len(output) <= 3000000,'转换结果过大。')
     return output

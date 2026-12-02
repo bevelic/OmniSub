@@ -96,3 +96,10 @@ class PublicRoutesTest(unittest.TestCase):
         aliases={'美国 01':'US DIA 01','美国 02':'HK->US 02','美国 03':'US CN2 03','美国 04':'US->HK 04','美国 05':'Unknown'}
         result=yaml.safe_load(profiles.render(profile(),raw(list(aliases)),original_names=aliases))
         self.assertEqual(result['proxy-groups'][0]['proxies'],['美国 03','美国 02','美国 01'])
+
+    def test_false_us_qualifiers_and_city_substrings_are_rejected(self):
+        invalid=['US CN2 回国','美国 DIA 回国','非美国 CN2','伪美国 DIA','偽美國 CN2','not US CN2','fake LAX 01','non-USA DIA','pseudo-Seattle CN2','US 回香港','New Yorkish CN2','Los Angelestown DIA','business DIA','NOLAX CN2','HK->非美国 DIA','HK->US 回国']
+        for label in invalid:
+            with self.subTest(label=label):self.assertIsNone(profiles.us_route_role(label))
+        result=yaml.safe_load(profiles.render(profile(),raw(invalid)))
+        self.assertEqual(result['proxy-groups'][0]['proxies'],['REJECT'])

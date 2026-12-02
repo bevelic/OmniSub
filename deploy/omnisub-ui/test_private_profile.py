@@ -83,3 +83,36 @@ class PrivateProfileTest(unittest.TestCase):
         result=yaml.safe_load(module.render(profile,input_raw()))
         self.assertEqual(result['dns'],profile['config']['dns'])
         self.assertEqual(result['profile'],{'store-selected':True})
+
+    def test_backtick_filters_follow_fragment_order_and_deduplicate(self):
+        # Matches the ordered OR + first-name-wins behavior of Mihomo GroupBase.
+        for target in ('clash','stash'):
+            profile=fixture(target)
+            group=profile['config']['proxy-groups'][0]
+            group.update(filter='(?i)^a`(?i)b')
+            aliases={'display-1':'B-only','display-2':'A-first','display-3':'a-b'}
+            prototype=yaml.safe_load(input_raw())['proxies'][0]
+            raw=yaml.safe_dump({'proxies':[dict(prototype,name=name) for name in aliases]})
+            result=yaml.safe_load(module.render(profile,raw,original_names=aliases))
+            # Explicit fixed candidate is unmatched, so the multi-provider global
+            # reorder puts it after the candidates matched by the filter fragments.
+            self.assertEqual(result['proxy-groups'][0]['proxies'],['display-2','display-3','display-1','fixed'])
+            group['exclude-filter']='(?i)b-only`(?i)^fixed$'
+            result=yaml.safe_load(module.render(profile,raw,original_names=aliases))
+            self.assertEqual(result['proxy-groups'][0]['proxies'],['display-2','display-3'])
+            self.assertNotIn('filter',result['proxy-groups'][0])
+            self.assertNotIn('exclude-filter',result['proxy-groups'][0])
+
+    def test_native_inline_keeps_backtick_filter_fields(self):
+        profile=fixture()
+        group=profile['config']['proxy-groups'][0]
+        group.update(filter='(?i)^region`(?i)backup',**{'exclude-filter':'(?i)disabled`(?i)blocked'})
+        output=yaml.safe_load(module.render(profile,input_raw()))
+        self.assertEqual(output['proxy-groups'],profile['config']['proxy-groups'])
+        self.assertEqual(output['proxy-providers']['input']['type'],'inline')
+
+    def test_filter_fragment_errors_are_generic_and_bounded(self):
+        for expression in ('(?i)a`[','`'.join(['a']*17)):
+            profile=fixture();profile['config']['proxy-groups'][0]['filter']=expression
+            with self.assertRaises(ValueError) as caught:module.validate(profile)
+            self.assertNotIn(expression,str(caught.exception))

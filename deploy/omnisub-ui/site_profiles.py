@@ -3,7 +3,7 @@ import copy
 from functools import lru_cache
 import stat
 import private_profile
-from smart_names import parse_name
+from smart_names import parse_name, ALIASES, AIRPORTS
 import hashlib
 import ipaddress
 import json
@@ -213,8 +213,14 @@ def has_site_routes(profile):
     return profile.get('format',1)==1 and any(group.get('site-routes')=='us-egress' for group in profile.get('config',{}).get('proxy-groups',[]))
 
 
+_US_GEO = sorted(set(['美国','美國','US','USA','🇺🇸']+ALIASES['US']+AIRPORTS['US']),key=len,reverse=True)
+_US_GEO_RE = '(?:'+'|'.join((r'(?<![A-Za-z])' if token[0].isascii() else '')+re.escape(token)+(r'(?![A-Za-z])' if token[-1].isascii() else '') for token in _US_GEO)+')'
+_FALSE_US = re.compile(r'(?i)(?:非|伪|偽|假|不是|并非|並非|\bnot\b|\bno\b|\bnon\b|\bfake\b|\bpseudo\b)[ _-]*'+_US_GEO_RE)
+
+
 def us_route_role(label):
     """Conservative original-label evidence; does not prove the physical exit IP."""
+    if _FALSE_US.search(label):return None
     tags=list(re.finditer(r'(?i)(?<![A-Za-z0-9])(?:CN2|DIA)(?![A-Za-z0-9])',label))
     roles={match[0].upper() for match in tags}
     if len(roles)>1:return None
