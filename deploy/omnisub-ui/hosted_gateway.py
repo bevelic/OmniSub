@@ -264,6 +264,15 @@ def inspect_sources(src, options=None, output_target=None, capture=False):
             check(isinstance(doc,dict) and not doc.get("proxy-providers") and isinstance(doc.get("proxies"),list), "请提供节点链接或带 proxies 的 YAML，嵌套订阅请直接填写原地址。")
             check(all(isinstance(n, dict) and isinstance(n.get("name"), str) for n in doc["proxies"]), "YAML 节点缺少名称。")
             rows=[n for n in doc["proxies"] if selected(n["name"])]
+            if output_target == "stash" and not capture:
+                issues = []
+                udp_off = sum(n.get("type") == "vless" and n.get("udp") is False for n in rows)
+                vmess_fp = sum(n.get("type") == "vmess" and bool(n.get("client-fingerprint")) for n in rows)
+                if udp_off: issues.append(f"{udp_off} 个 VLESS 节点要求关闭 UDP")
+                if vmess_fp: issues.append(f"{vmess_fp} 个 VMess 节点指定了 TLS 客户端指纹")
+                if issues:
+                    raise InputError("当前 Stash 导出无法保留以下设置：" + "；".join(issues) +
+                                     "。请选择 Clash(Mihomo)，或筛选兼容的节点后再生成。")
             if not rows: return
             for n in rows:
                 if n.get("type") in ("hysteria2","hy2") and n.get("ports") is not None:

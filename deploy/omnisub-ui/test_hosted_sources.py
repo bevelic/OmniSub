@@ -118,3 +118,15 @@ class HoppingSourcesTest(unittest.TestCase):
         raw=yaml.safe_dump({"proxies":[{**node,"port":15000}]}).encode()
         with patch.object(gw,"request_engine",return_value=raw), self.assertRaisesRegex(gw.InputError,"跳跃端口"):
             gw.build(d)
+
+class StashSourceFidelity(unittest.TestCase):
+    def test_explicit_transport_requirements_fail_before_silent_loss(self):
+        import yaml
+        def sample(name,kind,**extra):
+            return dict(name=name,type=kind,server='edge.invalid',port=443,**extra)
+        src=yaml.safe_dump({'proxies':[sample('A','vless',udp=False),sample('B','vmess',**{'client-fingerprint':'chrome'}),sample('C','ss')]})
+        with self.assertRaisesRegex(gw.InputError,'1 个 VLESS.*1 个 VMess'):
+            gw.inspect_sources(src,{},'stash')
+        _,written,auth=gw.inspect_sources(src,{'include':'C'},'stash')
+        self.assertEqual(written,1)
+        self.assertEqual(gw.inspect_sources(src,{},'clash')[1],3)
