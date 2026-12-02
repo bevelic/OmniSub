@@ -13,7 +13,7 @@ ap.add_argument('origin')
 args = ap.parse_args()
 origin = args.origin.rstrip('/')
 assert urlsplit(origin).scheme in {'http', 'https'}
-names = ['🇩🇪 [DE-01]Vless|Ciallo|x1', '🇩🇪 [DE-03]Vless|Ciallo|x1', 'Other']
+names = ['🇩🇪 [DE-01]Demo|Pool|x1', '🇩🇪 [DE-03]Demo|Pool|x1', 'Other']
 wanted = ['🇩🇪 德国 01', '🇩🇪 德国 03', 'Other']
 region = {'mode': 'region'}
 regex = {'mode': 'regex', 'find': r'^(🇩🇪)\s*\[DE-([0-9]+)\].*$', 'replace': '$1 德国 $2'}
@@ -62,7 +62,7 @@ def test():
     for f in ({'mode':'regex','find':'([','replace':'x'},
               {'mode':'regex','find':'(DE)','replace':'$2'}):
         assert fetch('/api/links',{'action':'preview_rename','rule':f,'names':names})[0]==422
-    literal={'mode':'literal','find':'Vless|Ciallo','replace':'线路'}
+    literal={'mode':'literal','find':'Demo|Pool','replace':'线路'}
     assert '线路|x1' in api({'action':'preview_rename','rule':literal,'names':names})['rows'][0]['after']
     print('PASS presets, captures, unmatched names, literal pipe and validation',flush=True)
     uri='\n'.join(ss(name,i) for i,name in enumerate(names))

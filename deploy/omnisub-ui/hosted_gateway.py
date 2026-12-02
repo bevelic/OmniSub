@@ -20,8 +20,11 @@ import yaml
 from cryptography.fernet import Fernet, InvalidToken
 from flask import Flask, Response, jsonify, request, send_from_directory
 
+import rules_center as center
+
 app = Flask(__name__, static_folder=None)
-app.config["MAX_CONTENT_LENGTH"] = 8192
+app.register_blueprint(center.bp)
+app.config["MAX_CONTENT_LENGTH"] = 96 * 1024
 # Lazy initialization keeps health/public catalog usable without reading secrets.
 def link_seal():
     return Fernet(Path(os.environ.get("OMNISUB_LINK_KEY_FILE", "/run/secrets/link-key")).read_bytes().strip())
@@ -104,8 +107,8 @@ def remote(url):
     raise InputError("订阅来源重定向次数过多。")
 
 
-def recipe(obj):
-    check(isinstance(obj, dict) and set(obj) <= {"target", "sources", "list", "ver", "options", "template"}, "含有不支持的选项。")
+def recipe(obj, archived=False):
+    check(isinstance(obj, dict) and set(obj) <= {"target", "sources", "list", "ver", "options", "template", "rename_preset"}, "含有不支持的选项。")
     t, src = obj.get("target"), obj.get("sources")
     check(isinstance(t, str) and t in targets and isinstance(src, str) and 0 < len(src.encode()) <= 4200,
           "请选择格式，来源合计最多 4.2 KB。")
@@ -115,6 +118,10 @@ def recipe(obj):
     check(isinstance(opts, dict) and set(opts) <= boolean_options | text_options,
           "含有不支持的可选参数。")
     opts = dict(opts)
+    if "rename_preset" in obj:
+        preset = center.resolve(obj["rename_preset"], "rename", archived)
+        check("rename_rule" not in opts or opts["rename_rule"] == preset, "预设已改变，请重新选择。")
+        opts["rename_rule"] = preset
     for key, value in opts.items():
         check(t in option_targets[key], "所选客户端不支持该可选参数。")
         if key == "rename_rule":
@@ -141,15 +148,19 @@ def recipe(obj):
     check(not ("emoji" in opts and ({"add_emoji", "remove_emoji"} & opts.keys())),
           "Emoji 总开关不能与添加、移除选项同时使用。")
     template = obj.get("template", "default")
-    check(isinstance(template, str) and template in template_paths and (template == "default" or (t in template_targets and not obj.get("list"))),
+    check(isinstance(template, str), "分流模板无效。")
+    custom = template not in template_paths
+    if custom: center.resolve(template, "template", archived)
+    check(template == "default" or (t in (center.TARGETS if custom else template_targets) and not obj.get("list")),
           "所选模板不适用于当前客户端或节点列表。")
     return {"target": t, "sources": src.strip(), "list": obj.get("list", False),
             **({"ver": str(obj.get("ver", "6"))} if t == "surge" else {}),
             **({"options": opts} if opts else {}),
+            **({"rename_preset": obj["rename_preset"]} if "rename_preset" in obj else {}),
             **({"template": template} if template != "default" else {})}
 
 
-def inspect_sources(src, options=None, output_target=None):
+def inspect_sources(src, options=None, output_target=None, capture=False):
     options = options or {}
     def selected(name):
         name = str(name).casefold()
@@ -183,6 +194,7 @@ def inspect_sources(src, options=None, output_target=None):
             rows=[n for n in doc["proxies"] if selected(n["name"])]
             if not rows: return
             for n in rows:
+                if capture: continue
                 check(isinstance(n,dict) and isinstance(n.get("name"),str) and n.get("server") and n.get("port"),"YAML 节点缺少名称、地址或端口。")
                 pins |= any(str(k).lower() in ("fingerprint","server-cert-fingerprint","pinsha256","certificate-public-key-sha256") and n[k] for k in n)
                 if n.get("type") in ("hysteria2","hy2"):
@@ -241,7 +253,7 @@ def inspect_sources(src, options=None, output_target=None):
                     line = line.partition("#")[0]+"#"+quote(changed,safe="")
 
             pins |= any(k.lower() in ("pinsha256","fingerprint","server-cert-fingerprint") for k,_ in parse_qsl(p.query))
-            if p.scheme in ("hy2","hysteria2"):
+            if not capture and p.scheme in ("hy2","hysteria2"):
                 secret=unquote(p.netloc.rpartition("@")[0])
                 check(secret and p.hostname,"Hysteria2 节点缺少认证或服务器地址。")
                 # Current release can leave percent escapes in exported credentials.
@@ -251,7 +263,7 @@ def inspect_sources(src, options=None, output_target=None):
     check(sum(s.strip().startswith("https://") for s in src.splitlines())<=4,"一次最多合并 4 个订阅。")
     add(src,True)
     check(0<count<=512,"一次可转换 1 至 512 个节点。")
-    check(not pins,"此版本尚不能在所有格式保留证书指纹，已停止转换。请在对应客户端使用原配置。")
+    check(capture or not pins,"此版本尚不能在所有格式保留证书指纹，已停止转换。请在对应客户端使用原配置。")
     return parts,count,auth
 
 
@@ -383,7 +395,7 @@ def count_output(t, raw):
 
 def materialize(d):
     # Fetch once with the existing SSRF/size protections, before option filtering.
-    return inspect_sources(d["sources"])[0]
+    return inspect_sources(d["sources"], capture=True)[0]
 
 
 def prepare_parts(d, originals):
@@ -410,8 +422,35 @@ def prepare_parts(d, originals):
             return (not options.get("include") or options["include"].casefold() in name) and (not options.get("exclude") or options["exclude"].casefold() not in name)
         before = [r for r in before if selected_record(r)]
         rows = [{"before": a["name"], "after": b["name"], "changed": a["name"] != b["name"], "warnings": []} for a, b in zip(before, after)]
+        if options.get("rename"):
+            old, new = options["rename"].split("@")
+            for row in rows: row["after"] = row["after"].replace(old, new)
         if rule: rename_names(rule, [r["name"] for r in before])
     return parts, total, auth, rows
+
+
+_TYPE_PREFIX = re.compile(r"^\[(?:SS|SSR|VMess|Trojan|Snell|HTTP|HTTPS|SOCKS5|WireGuard|Vless|Hysteria2?|Tuic|AnyTLS|Naive|Mieru|Unknown)\] ", re.I)
+_FLAG_PREFIX = re.compile(r"^(?:[\U0001F1E6-\U0001F1FF]{2}\s*)+")
+
+def match_display(rows, exported, opts):
+    """Match exact labels first, then only transformations explicitly requested."""
+    flag = any(opts.get(k) for k in ("emoji", "add_emoji", "remove_emoji"))
+    def bare(n, target=False):
+        if target and opts.get("append_type"): n = _TYPE_PREFIX.sub("", n, count=1)
+        return _FLAG_PREFIX.sub("", n) if flag else n
+    waiting = []
+    available = set(exported)
+    for row in rows:
+        if row["after"] in available: available.remove(row["after"])
+        else: waiting.append(row)
+    by_name = {}
+    for n in available: by_name.setdefault(bare(n, True), []).append(n)
+    needed = Counter(bare(r["after"]) for r in waiting)
+    for row in waiting:
+        key = bare(row["after"])
+        candidates = by_name.get(key, [])
+        check(len(candidates) == needed[key] == 1, "显示选项导致名称无法唯一对应，请调整 Emoji 或类型设置。")
+        row["after"] = candidates[0]
 
 
 def build(d, originals=None, preview=False):
@@ -423,7 +462,7 @@ def build(d, originals=None, preview=False):
         parts, total, auth = inspect_sources(d["sources"], d.get("options"), d["target"])
         preview_rows = None
     t = d["target"]
-    params = {"target": t, "url": "|".join(parts), "config": template_paths[d.get("template", "default")],
+    params = {"target": t, "url": "|".join(parts), "config": template_paths.get(d.get("template", "default"), template_paths["default"]),
               "expand": "true", "insert": "false", "upload": "false",
               **{k: str(v).lower() for k, v in d.get("options", {}).items() if k in boolean_options}}
     if d.get("options", {}).get("emoji") is False:
@@ -470,6 +509,8 @@ def build(d, originals=None, preview=False):
         check(len(raw) <= 3_000_000, "转换结果过大。")
     if t == "surge":
         raw = b"\n".join(line for line in raw.split(b"\n") if not line.startswith(b"#!MANAGED-CONFIG"))
+    if d.get("template","default") not in template_paths:
+        raw = center.rule_output(t, raw, center.resolve(d["template"], "template", True))
     written, actual_auth = count_output(t, raw)
     check(Counter(actual_auth) == Counter(auth), "转换后的 Hysteria2 认证与来源不一致，已停止交付。")
     check(written == total, "所选格式不能完整保留这组节点，已停止生成。请按协议拆分或更换格式。")
@@ -487,11 +528,7 @@ def build(d, originals=None, preview=False):
         overlays = opts.get("append_type") or opts.get("emoji") or opts.get("add_emoji") or opts.get("remove_emoji")
         if Counter(final_names) != expected:
             check(overlays, "目标导出改写了节点名称，无法核对一一对应关系，请更换目标或名称。")
-            available=list(final_names)
-            for row in preview_rows:
-                candidates=[n for n in available if row["after"] in n or re.sub(r"^[\U0001F1E6-\U0001F1FF]{2}\s*", "", row["after"]) == n]
-                check(len(candidates) == 1, "显示选项导致名称无法唯一对应，请调整 Emoji 或类型设置。")
-                row["after"]=candidates[0];available.remove(candidates[0])
+            match_display(preview_rows, final_names, opts)
         for row in preview_rows: row["changed"] = row["before"] != row["after"]
     if preview: return raw, written, preview_rows
     return raw, written
@@ -501,6 +538,7 @@ def build(d, originals=None, preview=False):
 def failed(e):
     from werkzeug.exceptions import HTTPException
     if isinstance(e,HTTPException):return jsonify(error=e.name),e.code
+    if isinstance(e,RenameError) and str(e)=="预览已过期，请重新预览。":return jsonify(error=str(e),code="snapshot_expired"),422
     return jsonify(error=str(e) if isinstance(e,(InputError,RenameError)) else "读取来源或转换失败，请检查来源后重试。"),422
 
 
@@ -511,6 +549,7 @@ def headers(r):
     return r
 
 
+@app.get("/rules")
 @app.get("/")
 def index():return send_from_directory(assets,"index.html")
 
@@ -558,6 +597,7 @@ def create():
         check(set(payload) == {"rule", "names"}, "预览参数无效。")
         rule = payload["rule"]
         if isinstance(rule, dict) and rule.get("mode") == "smart":
+            check(os.getenv("OMNISUB_SMART_ENABLED","1")=="1", "本站已暂停新建智能改名。")
             names = payload["names"]
             check(isinstance(names, list) and 0 < len(names) <= 512, "一次预览支持1至512个名称。")
             return jsonify(rows=allocate([{"name": n, "identity": n} for n in names], rule, b"sample-only"), final=False)
@@ -566,6 +606,8 @@ def create():
     snapshot = payload.pop("snapshot", None)
     check(snapshot is None or isinstance(snapshot, str), "预览标识无效。")
     d = recipe(payload)
+    check(os.getenv("OMNISUB_SMART_ENABLED","1")=="1" or d.get("options",{}).get("rename_rule",{}).get("mode")!="smart","本站已暂停新建智能改名。")
+    check(action!="preview_sources" or os.getenv("OMNISUB_PREVIEW_ENABLED","1")=="1", "本站已暂停新的整批预览。")
     owner = request.cookies.get("omnisub_preview") or secrets.token_urlsafe(32)
     originals = snapshots.get(snapshot, owner, d) if snapshot else None
     if action == "preview_sources":
@@ -582,6 +624,11 @@ def create():
     if originals is not None:
         initial, _ = snapshots.put("export", d, [base64.b64encode(first_raw).decode()])
         d = {**d, "initial_snapshot": initial}
+    if "rename_preset" in d:
+        d = dict(d)
+        remaining = {k:v for k,v in d.get("options",{}).items() if k != "rename_rule"}
+        if remaining: d["options"] = remaining
+        else: d.pop("options",None)
     token=link_seal().encrypt(json.dumps(d,ensure_ascii=False,separators=(",",":")).encode()).decode()
     check(len(token)<6500,"更新地址过长，请改用原订阅网址。")
     return jsonify(path="/s/"+token,count=count)
@@ -594,7 +641,7 @@ def feed(token):
         try:
             decoded=json.loads(link_seal().decrypt(token.encode()))
             initial=decoded.pop("initial_snapshot", None)
-            d=recipe(decoded)
+            d=recipe(decoded, archived=True)
         except (InvalidToken,ValueError):return jsonify(error="更新地址无效。"),404
     else:
         q=request.args

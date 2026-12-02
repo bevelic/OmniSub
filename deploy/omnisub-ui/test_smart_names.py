@@ -40,6 +40,13 @@ class SmartTests(unittest.TestCase):
         self.env.start();Path(self.tmp.name+'/link-key').write_bytes(Fernet.generate_key())
         self.network=patch.object(socket,'create_connection',side_effect=AssertionError('network forbidden'));self.network.start()
     def tearDown(self):self.network.stop();self.env.stop();self.tmp.cleanup()
+    def test_explicit_overlay_matches_exact_payloads_without_substrings(self):
+        rows=[{"after":s} for s in ["美国 01", "美国 010", "🇨🇦 中转", "[SS] 原名"]]
+        gateway.match_display(rows, ["[SS] 🇺🇸 美国 010","[VMess] 🇺🇸 美国 01","[Trojan] 中转","[SS] [SS] 原名"], {"append_type":True,"emoji":True})
+        self.assertEqual([r["after"] for r in rows],["[VMess] 🇺🇸 美国 01","[SS] 🇺🇸 美国 010","[Trojan] 中转","[SS] [SS] 原名"])
+        with self.assertRaises(gateway.InputError):
+            gateway.match_display([{"after":"🇺🇸 中转"},{"after":"🇬🇧 中转"}],["[SS] 中转","[Trojan] 中转"],{"append_type":True,"emoji":True})
+
     def test_acceptance_and_legacy(self):
         names=['Vendor US Seattle 1','[DE-03] tail','Vendor KR Seoul 1','Vendor HK city 2']
         self.assertEqual([r['after'] for r in allocate(records(names),RULE,b'key')],['美国 01','德国 03','韩国 01','香港 02'])
