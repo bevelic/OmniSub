@@ -49,6 +49,15 @@ class LockedNamesTest(unittest.TestCase):
             self.assertIn(LOCK,exported_names('clash',raw,gw.ini_sections))
             row=next(r for r in rows if r['before']==LOCK)
             self.assertEqual(row['after'],LOCK); self.assertFalse(row['changed'])
+    def test_incompatible_locked_name_only_skips_that_node_for_ini(self):
+        from collections import Counter
+        original=gw.materialize({'sources':source(['protected🔒=entry',LOCK,'plain'])})
+        skips=Counter()
+        kept=gw._candidates({'target':'surge'},original,skips)
+        self.assertEqual([r['name'] for r in unpack(kept)[0]],[LOCK,'plain'])
+        self.assertEqual(sum(skips.values()),1)
+        self.assertEqual(gw._candidates({'target':'stash'},original,Counter()),original)
+
     def test_conflict_and_unrepresentable_names_fail(self):
         with self.assertRaisesRegex(gw.InputError,'重复'):
             gw.protect_locked(gw.inspect_sources(source([LOCK,LOCK]))[0],'clash')

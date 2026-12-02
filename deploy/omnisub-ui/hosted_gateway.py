@@ -591,14 +591,17 @@ def rewrite_dialers(parts, mapping):
     return out
 
 
+def incompatible_locked_name(name, target):
+    return target in ini_sections and locked_name(name) and any(c in name for c in ',=[];#')
+
+
 def protect_locked(parts, target):
     """Keep protected names out of engine display transforms; filters ran earlier."""
     records, writers = unpack(parts)
     names = [r['name'] for r in records if locked_name(r['name'])]
     check(len(names) == len(set(names)), "受保护节点名称重复，请先修改来源名称。")
-    if target in ini_sections:
-        check(not any(any(c in n for c in ',=[];#') for n in names),
-              "目标格式不能完整保留受保护节点名称中的分隔符。")
+    check(not any(incompatible_locked_name(n, target) for n in names),
+          "目标格式不能完整保留受保护节点名称中的分隔符。")
     prefix = 'OmniSubLocked' + secrets.token_hex(16)
     mapping = {}
     rows = []
@@ -793,6 +796,8 @@ def _candidates(d, parts, skips):
         if d["target"] in allowed and kind not in allowed[d["target"]]:
             reason = "目标格式不支持此节点协议"
         if pins_in_source: reason = "目标格式无法安全保留该节点的证书指纹"
+        if incompatible_locked_name(record["name"], d["target"]):
+            reason = "目标格式不能完整保留带锁节点名中的分隔符"
         if reason: skips[reason] += 1
         else: keep.add(i)
     check(keep or not skips, "没有可供当前客户端使用的节点。请更换客户端或订阅来源。")
