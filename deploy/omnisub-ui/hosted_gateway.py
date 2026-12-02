@@ -1,5 +1,6 @@
 """Anonymous, same-origin access to a private OmniSub. No recipe database or access logs."""
 import base64
+import hmac
 import csv
 import http.client
 import ipaddress
@@ -130,6 +131,10 @@ def remote(url):
     raise InputError("订阅来源重定向次数过多。")
 
 
+def profiles_available():
+    return bool(site_profiles.catalog())
+
+
 def recipe(obj, archived=False):
     check(isinstance(obj, dict) and set(obj) <= {"target", "sources", "list", "ver", "options", "template", "rename_preset"}, "含有不支持的选项。")
     t, src = obj.get("target"), obj.get("sources")
@@ -173,9 +178,13 @@ def recipe(obj, archived=False):
     template = obj.get("template", "default")
     check(isinstance(template, str), "分流模板无效。")
     site = template.startswith('site-')
+    if not archived and os.getenv("OMNISUB_SITE_CATALOG_ONLY") == "1" and profiles_available() and template in ("direct","lan"):
+        check(False, "此模板已停止新建。")
     custom = not site and template not in template_paths
     if custom: center.resolve(template, "template", archived)
-    supported = center.site_profile(template)['targets'] if site else (center.TARGETS if custom else template_targets)
+    profile = center.site_profile(template) if site else None
+    supported = ['clash','stash'] if site else (center.TARGETS if custom else template_targets)
+    if site: supported = [target for target in supported if target in profile['targets']]
     check(template == "default" or (t in supported and not obj.get("list")),
           "所选模板不适用于当前客户端或节点列表。")
     return {"target": t, "sources": src.strip(), "list": obj.get("list", False),
@@ -589,12 +598,13 @@ def build(d, originals=None, preview=False):
         check(len(raw) <= 3_000_000, "转换结果过大。")
     if t == "surge":
         raw = b"\n".join(line for line in raw.split(b"\n") if not line.startswith(b"#!MANAGED-CONFIG"))
-    if site_output:
+    deferred_profile = center.site_profile(d["template"]) if site_output else None
+    if site_output and deferred_profile.get("format",1) != 2:
         try:
             raw = site_profiles.render(center.site_profile(d["template"]),raw)
         except ValueError as e:
             raise InputError(str(e)) from e
-    elif d.get("template","default") not in template_paths:
+    elif not site_output and d.get("template","default") not in template_paths:
         raw = center.rule_output(t, raw, center.resolve(d["template"], "template", True))
     written, actual_auth = count_output(t, raw)
     check(Counter(row[:3] for row in actual_auth) == Counter(row[:3] for row in auth), "转换后的 Hysteria2 认证与来源不一致，已停止交付。")
@@ -616,6 +626,11 @@ def build(d, originals=None, preview=False):
             check(overlays, "目标导出改写了节点名称，无法核对一一对应关系，请更换目标或名称。")
             match_display(preview_rows, final_names, opts)
         for row in preview_rows: row["changed"] = row["before"] != row["after"]
+    if site_output and deferred_profile.get("format",1) == 2:
+        try:
+            raw = site_profiles.render(deferred_profile,raw)
+        except ValueError as e:
+            raise InputError(str(e)) from e
     if preview: return raw, written, preview_rows
     return raw, written
 
@@ -670,7 +685,7 @@ def health():
                        targets=sorted((targets - {"surge"}) | {"surge&ver=" + v for v in surge_versions}),
                        options=sorted(boolean_options | text_options | {"list"}),
                        option_targets={**option_targets, "list": sorted(yaml_targets)},
-                       templates=templates)
+                       templates=[] if os.getenv("OMNISUB_SITE_CATALOG_ONLY")=="1" and profiles_available() else templates)
     finally:c.close()
 
 
@@ -689,11 +704,17 @@ def create():
             return jsonify(rows=allocate([{"name": n, "identity": n} for n in names], rule, b"sample-only"), final=False)
         return jsonify(rows=rename_names(rule, payload["names"]), final=False)
     check(action in ("convert", "diagnose", "preview_sources"), "转换操作无效。")
+    template_pin = payload.pop("template_pin", None)
     snapshot = payload.pop("snapshot", None)
     check(snapshot is None or isinstance(snapshot, str), "预览标识无效。")
+    if os.getenv("OMNISUB_SITE_CATALOG_ONLY")=="1" and profiles_available() and payload.get("template") in ("default","direct","lan") and payload.get("target") in template_targets and not payload.get("list"):
+        check(False,"此模板已停止新建。")
     if "template" not in payload and payload.get("target") in template_targets and not payload.get("list"):
         payload["template"] = center.preferred_template(payload["target"])
     d = recipe(payload)
+    template_epoch = None
+    if d.get("template", "").startswith("site-") and center.site_profile(d["template"]).get("locked"):
+        template_epoch = center.verify_pin(template_pin)
     check(os.getenv("OMNISUB_SMART_ENABLED","1")=="1" or d.get("options",{}).get("rename_rule",{}).get("mode")!="smart","本站已暂停新建智能改名。")
     check(action!="preview_sources" or os.getenv("OMNISUB_PREVIEW_ENABLED","1")=="1", "本站已暂停新的整批预览。")
     owner = request.cookies.get("omnisub_preview") or secrets.token_urlsafe(32)
@@ -717,6 +738,7 @@ def create():
         remaining = {k:v for k,v in d.get("options",{}).items() if k != "rename_rule"}
         if remaining: d["options"] = remaining
         else: d.pop("options",None)
+    if template_epoch: d["template_epoch"] = template_epoch
     token=link_seal().encrypt(json.dumps(d,ensure_ascii=False,separators=(",",":")).encode()).decode()
     check(len(token)<6500,"更新地址过长，请改用原订阅网址。")
     return jsonify(path="/s/"+token,count=count)
@@ -729,12 +751,17 @@ def feed(token):
         try:
             decoded=json.loads(link_seal().decrypt(token.encode()))
             initial=decoded.pop("initial_snapshot", None)
+            template_epoch=decoded.pop("template_epoch", None)
             d=recipe(decoded, archived=True)
         except (InvalidToken,ValueError):return jsonify(error="更新地址无效。"),404
     else:
         q=request.args
         check(set(q)<={"url","target","list","ver"} and all(len(q.getlist(k))==1 for k in q) and q.get("list","false") in {"true","false"}, "转换参数无效。")
         d=recipe({"sources":q.get("url","").replace("|","\n"),"target":q.get("target"),"list":q.get("list")=="true",**({"ver":q["ver"]} if "ver" in q else {})})
+    if d.get("template", "").startswith("site-") and center.site_profile(d["template"]).get("locked"):
+        check(token and center.pin() and isinstance(template_epoch,str), "受限模板链接未授权或已失效。")
+        with center.db(True) as c:
+            check(hmac.compare_digest(template_epoch,center.epoch(c)), "受限模板链接未授权或已失效。")
     raw = None
     if token and initial:
         try: raw = base64.b64decode(snapshots.get(initial, "export", d)[0])

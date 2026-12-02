@@ -115,13 +115,11 @@ def session():
         r=current(c)
         return jsonify(authenticated=bool(r),configured=bool(pin()),**({'csrf':r['csrf']} if r else {}))
 
-@bp.post('/api/admin/unlock')
-def unlock():
+def verify_pin(supplied):
+    """Share login rate limits without granting a management session."""
     origin()
     val=pin()
     require(val,'本站未启用规则管理。',503)
-    data=request.get_json(silent=True)
-    supplied=data.get('pin','') if isinstance(data,dict) else ''
     now=int(time.time())
     peer=request.remote_addr or '-'
     # In this deployment the web service binds only to loopback and OpenResty
@@ -140,13 +138,22 @@ def unlock():
         if locked or bad>=5 or global_bad>=30:raise RuleError('尝试过于频繁，请稍后再试。',429)
         good=isinstance(supplied,str) and re.fullmatch(r'[0-9]{6}',supplied) and hmac.compare_digest(supplied,val)
         if good:
-            t=secrets.token_urlsafe(32);csrf=secrets.token_urlsafe(32)
             c.execute('DELETE FROM attempts WHERE peer=?',(peer,))
-            c.execute('INSERT INTO auth VALUES(?,?,?,?,?)',(fingerprint(t),csrf,now,now,epoch(c)))
         else:
             c.execute('INSERT INTO attempts VALUES(?,?)',(peer,now))
             if bad==4:c.execute('INSERT OR REPLACE INTO cooldowns VALUES(?,?)',(peer,now+600))
+        authorized_epoch=epoch(c) if good else None
     require(good,'PIN 不正确。',401)
+    return authorized_epoch
+
+@bp.post('/api/admin/unlock')
+def unlock():
+    data=request.get_json(silent=True)
+    authorized_epoch=verify_pin(data.get('pin','') if isinstance(data,dict) else '')
+    t=secrets.token_urlsafe(32);csrf=secrets.token_urlsafe(32)
+    now=int(time.time())
+    with db(True) as c:
+        c.execute('INSERT INTO auth VALUES(?,?,?,?,?)',(fingerprint(t),csrf,now,now,authorized_epoch))
     response=jsonify(authenticated=True,csrf=csrf)
     response.set_cookie(COOKIE,t,max_age=28800,secure=True,httponly=True,samesite='Strict',path='/')
     return response
@@ -289,7 +296,8 @@ def preferred_template(target):
         row=c.execute("SELECT id FROM defaults WHERE kind='template'").fetchone()
         key=row[0] if row else 'default'
         if key.startswith('site-'):
-            return key if target in site_profile(key)['targets'] else 'default'
+            profile=site_profile(key)
+            return key if not profile.get('locked',False) and target in profile['targets'] else 'default'
         if key in BUILTINS or target not in TARGETS:
             return key if key in BUILTINS else 'default'
         rule=item(c,key)
@@ -299,7 +307,8 @@ def site_item(c,key,private):
     profile=site_profile(key)
     row=c.execute("SELECT id FROM defaults WHERE kind='template'").fetchone()
     result=dict(id=key,kind='template',title=profile['title'],targets=profile['targets'],
-                display_rules=profiles.summarize(profile),site_profile=True,builtin=True,
+                display_rules=[] if profile.get('locked') and not private else profiles.summarize(profile),site_profile=True,builtin=True,
+                locked=bool(profile.get('locked')),format=profile.get('format',1),sort_order=profile.get('sort_order',0),
                 is_default=bool(row and row[0]==key),version=1,body=None)
     if private:
         result.update(revision=0,deleted=False,history=[],draft=None)
@@ -323,8 +332,9 @@ def item(c,key,private=False,detail=False):
     return add_template_yaml(o,c) if private else o
 
 def list_items(c,private=False):
-    keys=list(BUILTINS)+[r['id'] for r in profiles.catalog()]+[r[0] for r in c.execute('SELECT id FROM items'+('' if private else ' WHERE deleted=0 AND version>0')+' ORDER BY rowid')]
-    return [item(c,i,private) for i in keys]
+    builtin_keys=[key for key in BUILTINS if not (os.getenv("OMNISUB_SITE_CATALOG_ONLY")=="1" and profiles.catalog() and key in ("default","direct","lan"))]
+    keys=builtin_keys+[r['id'] for r in profiles.catalog()]+[r[0] for r in c.execute('SELECT id FROM items'+('' if private else ' WHERE deleted=0 AND version>0')+' ORDER BY rowid')]
+    return sorted([item(c,i,private) for i in keys],key=lambda row:row.get('sort_order',100))
 
 @bp.get('/api/rules')
 def catalog():
@@ -351,11 +361,12 @@ def change(key=None):
         require(isinstance(data,dict),'缺少规则内容。')
         action=data.get('action')
         if key in ('default','direct','lan') and action=='default':
+            require(not (os.getenv('OMNISUB_SITE_CATALOG_ONLY')=='1' and profiles.catalog()), '此模板已停止新建。')
             require(type(data.get('revision')) is int and data['revision']==0,'模板版本无效。')
             c.execute("INSERT OR REPLACE INTO defaults VALUES ('template',?)",(key,))
             return jsonify(item=item(c,key,True,True))
         if key and key.startswith('site-'):
-            site_profile(key)
+            require(not site_profile(key).get('locked'), '受限模板不能设为匿名默认。')
             require(action=='default' and type(data.get('revision')) is int and data['revision']==0,'部署提供的模板只能设为默认。')
             c.execute("INSERT OR REPLACE INTO defaults VALUES ('template',?)",(key,))
             return jsonify(item=site_item(c,key,True))
