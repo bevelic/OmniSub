@@ -81,6 +81,10 @@ Hysteria2 在 Mihomo YAML 中使用 `password`，在 Stash YAML 中使用 `auth`
 
 Mihomo 完整配置可保留远程 Proxy Provider，由客户端定期拉取节点。是否保留远程资源取决于输出目标、输入和请求参数。Provider 方式下，订阅地址仍可能出现在请求或生成的配置中。
 
+`max_allowed_rulesets` 默认限制每份外部配置最多 64 个规则集，也限制请求中 `ruleprepend` 与 `ruleappend` 的规则来源总数；它不限制节点数或订阅来源数。可在偏好配置的 `[advanced]`（YAML 为 `advanced:`）中显式修改。环境变量 `OMNISUB_MAX_ALLOWED_RULESETS=128` 优先于偏好配置，接受 1 至 4096 的十进制整数；空值、0、负数、非整数或越界值均回退到 64，不会关闭限制。未设置该环境变量时尊重显式配置，包括既有的 `0` 无上限语义。Compose 示例默认显式设置环境变量为 64。
+
+独立运行的 engine 必须在 engine 容器中设置该变量，设置在 Web/gateway 容器中不会生效。升级原生 engine 镜像后，仅重建 engine：`docker compose up -d --no-deps engine`（服务名以实际 Compose 为准）。已有独立 engine 容器应使用原来的镜像参数、网络和挂载重建该容器；不必启动 Web、数据库或其他服务。若暂不升级引擎，旧版只能通过挂载的偏好配置修改 `max_allowed_rulesets`，不会识别新增环境变量。
+
 用 `config` 选择外部模板。模板可以定义策略组和规则集，同一份模板是否适合多个客户端，取决于目标客户端支持的规则和配置字段。如果客户端使用的最简配置不含 DNS 设置，请在客户端配置 DNS，或换用包含 DNS 设置的基础模板。
 
 更多用法见上游的[远程订阅](https://github.com/Aethersailor/SubConverter-Extended/wiki/Remote-Subscriptions)、[模板](https://github.com/Aethersailor/SubConverter-Extended/wiki/External-Configuration)、[规则集](https://github.com/Aethersailor/SubConverter-Extended/wiki/Rules-and-Rulesets)和 [API 参数](https://github.com/Aethersailor/SubConverter-Extended/wiki/API-Reference)。OpenClash 的模板与规则另见 [Custom_OpenClash_Rules](https://github.com/Aethersailor/Custom_OpenClash_Rules)。

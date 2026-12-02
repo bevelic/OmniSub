@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -472,6 +473,13 @@ static void finalizeRuntimeSettings() {
         "proxy_provider.interval 必须是非负整数。");
   }
   finalizeBasicEnvironmentSettings();
+  const char *ruleset_limit_override = std::getenv("OMNISUB_MAX_ALLOWED_RULESETS");
+  global.maxAllowedRulesets = maxAllowedRulesetsOverride(
+      global.maxAllowedRulesets, ruleset_limit_override);
+  writeLog(LOG_LEVEL_INFO,
+           "RULESET_LIMIT max_allowed_rulesets=" +
+               std::to_string(global.maxAllowedRulesets) + " source=" +
+               (ruleset_limit_override ? "environment" : "preference/default"));
   finalizeSecuritySettings();
   finalizePerformanceSettings();
   finalizeDashboardAuthSettings();
@@ -1685,6 +1693,7 @@ bool readConf() {
     global.proxyBypass = kDefaultProxyBypass;
     global.proxyProviderInterval = kDefaultProxyProviderInterval;
     global.proxyProviderDirect = kDefaultProxyProviderDirect;
+    global.maxAllowedRulesets = kDefaultMaxAllowedRulesets;
     global.stashBase = kDefaultStashRuleBase;
     global.surgePolicyPath = true;
     global.surfboardPolicyPath = true;
