@@ -6,6 +6,7 @@ import re
 import unicodedata
 from decimal import Decimal
 from rename_rules import REGIONS, RenameError, valid_name
+from region_data import REGION_NAMES
 
 VERSION = 'smart-v1'
 # This dictionary is part of smart-v1; the legacy region dictionary is unchanged.
@@ -149,7 +150,8 @@ def allocate(records,rule,key):
         identity=json.dumps(record['identity'],sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()
         rows.append({'before':record['name'],**info,'after':record['name'], '_id':hmac.new(key,identity,hashlib.sha256).digest(), '_writable':record.get('writable',True)})
     reserved={r['before'] for r in rows if not r['region'] or not r['_writable']}
-    used={code:set() for code in COUNTRIES}
+    display_names=V2_COUNTRIES if rule.get('version')=='smart-v2' else COUNTRIES
+    used={code:set() for code in display_names}
     # Reserve every original number before allocating any missing/duplicate number.
     for row in rows:
         if row['region'] and row['number'] is not None: used[row['region']].add(int(row['number']))
@@ -161,7 +163,7 @@ def allocate(records,rule,key):
         code=row['region']
         if not code:continue
         number=row['number']; suffix=(' '+row['suffix']) if row['suffix'] else ''
-        def display(n):return COUNTRIES[code]+' '+str(n).zfill(2)+suffix
+        def display(n):return display_names[code]+' '+str(n).zfill(2)+suffix
         slot=(code,int(number)) if number is not None else None
         if number is None or slot in assigned or display(number) in reserved:
             n=1
@@ -187,19 +189,47 @@ AIRPORTS = {
 }
 
 
+# Existing short local labels win over generated administrative long names.
+V2_COUNTRIES={code:COUNTRIES.get(code,names[0]) for code,names in REGION_NAMES.items()}
+AIRPORTS.update({
+ 'JP':AIRPORTS['JP']+['TYO','OSA','OKA','Kobe','神户','神戶','Yokohama','横滨','橫濱'],
+ 'KR':AIRPORTS['KR']+['SEL','CJU','Jeju','济州','濟州','Incheon','仁川'],
+ 'US':AIRPORTS['US']+['NYC','CHI','WAS','ATL','BOS','MIA','DEN','LAS','PHX','PDX','San Diego','圣迭戈','聖地牙哥','Atlanta','亚特兰大','Boston','波士顿','Miami','迈阿密','迈阿密','Denver','丹佛','Las Vegas','拉斯维加斯','Phoenix','凤凰城','Portland','波特兰'],
+ 'GB':AIRPORTS['GB']+['LON','London','Manchester','曼彻斯特'],
+ 'FR':AIRPORTS['FR']+['PAR','ORY','Marseille','马赛'],
+ 'DE':AIRPORTS['DE']+['BER','DUS','HAM','Munich','慕尼黑','Dusseldorf','杜塞尔多夫'],
+ 'CA':AIRPORTS['CA']+['YTO','YUL','Montreal','蒙特利尔'],
+ 'AU':AIRPORTS['AU']+['BNE','PER','Brisbane','布里斯班','Perth','珀斯'],
+ 'BR':['GRU','GIG','SAO','Rio de Janeiro','里约热内卢'],
+ 'IN':AIRPORTS['IN']+['BLR','MAA','HYD','Bangalore','班加罗尔','Chennai','钦奈','Hyderabad','海得拉巴'],
+ 'TR':['IST','Istanbul','伊斯坦布尔'], 'CH':['ZRH','GVA','Geneva','日内瓦'],
+ 'IT':['MIL','ROM','MXP','FCO','Rome','罗马'], 'ES':['MAD','BCN','Barcelona','巴塞罗那'],
+ 'ZA':['JNB','CPT','Cape Town','开普敦'], 'NZ':['AKL','WLG','Wellington','惠灵顿'],
+ 'RU':['MOW','SVO','DME','LED','Saint Petersburg','圣彼得堡'],
+ 'FI':['HEL'], 'SE':['ARN'], 'NO':['OSL'], 'PL':['WAW'], 'IE':['DUB'],
+ 'PT':['LIS'], 'AT':['VIE'], 'BE':['BRU'], 'CZ':['PRG'], 'DK':['CPH'],
+ 'HU':['BUD'], 'RO':['OTP'], 'GR':['ATH'], 'IS':['KEF'], 'IL':['TLV'],
+ 'MX':['MEX'], 'CL':['SCL'], 'AR':['EZE','BUE'], 'CO':['BOG'], 'PE':['LIM'],
+ 'EG':['CAI'], 'SA':['RUH','JED'], 'BD':['DAC'], 'PK':['KHI','ISB'],
+ 'NG':['LOS'], 'KE':['NBO'], 'MA':['CMN'], 'KZ':['ALA'], 'UZ':['TAS'],
+ 'KH':['PNH'], 'NP':['KTM'], 'LK':['CMB'], 'MM':['RGN'], 'LA':['VTE'],
+ 'CN':AIRPORTS['CN']+['BJS','SHA','CTU','CKG','Chengdu','成都','Chongqing','重庆'],
+})
+
 def v2_patterns():
     result=[]
-    ambiguous={'IN','NO','IS','AT','BE','IT','MY'}
-    for code in COUNTRIES:
-        if code == 'UK': continue
-        aliases=set([COUNTRIES[code]]+ALIASES.get(code,[])+AIRPORTS.get(code,[])+(['UK'] if code == 'GB' else []))
+    ambiguous={'IN','NO','IS','AT','BE','IT','MY','AS','TO','DO','BY','ME','AM','SO','ID','IO','MS','PS','CC','CD','CF','CV','FM','GP','VC','SH','RS','GA','IM','GI'}
+    service_codes={'AI','TV','SS','WS','SD','AD'}
+    for code in V2_COUNTRIES:
+        aliases=set([V2_COUNTRIES[code],*REGION_NAMES[code]]+ALIASES.get(code,[])+AIRPORTS.get(code,[])+(['UK'] if code == 'GB' else []))
         fragments=[]
-        for alias in sorted(aliases,key=len,reverse=True):
+        for alias in sorted({unicodedata.normalize('NFKC',value) for value in aliases},key=len,reverse=True):
             fragments.append((r'(?<![A-Za-z])' if alias[0].isascii() else '')+re.escape(alias)+(r'(?![A-Za-z])' if alias[-1].isascii() else ''))
         result.append((code,re.compile('|'.join(fragments),re.I)))
-        # Common English words only count as ISO codes in brackets or before a route ID.
-        iso=(r'(?:\[|【)'+code+r'(?=[\s\d_-]|\]|】)' if code in ambiguous else r'(?<![A-Za-z])'+code+r'(?![A-Za-z])')
-        result.append((code,re.compile(iso,0 if code in ambiguous else re.I)))
+        bracket=r'(?<=[\[【])'+code+r'(?=[\s\d_-]|\]|】)'
+        numbered=r'(?<![A-Za-z])'+code+r'(?=[ _-]*[0-9]{1,6}(?![0-9.]))'
+        iso=r'(?<=[\[【])ISO[: -]'+code+r'(?=[\s\d_-]|\]|】)' if code in service_codes else '(?:'+bracket+'|'+numbered+')' if code in ambiguous else r'(?<![A-Za-z])'+code+r'(?![A-Za-z])'
+        result.append((code,re.compile(iso)))
     return result
 
 
@@ -215,11 +245,14 @@ def parse_v2(name,rule):
     text=unicodedata.normalize('NFKC',name)
     evidence={}
     region_text=re.sub(r'(?i)(?<![A-Za-z0-9])CN2(?![A-Za-z0-9])',lambda match:' '*len(match[0]),text)
-    for code,pattern in V2_PATTERNS:
-        for match in pattern.finditer(region_text): evidence.setdefault(code,[]).append(match.span())
+    signals=[(code,match.span()) for code,pattern in V2_PATTERNS for match in pattern.finditer(region_text)]
+    # Prefer a full country/city name over nested names (e.g. Papua New Guinea).
+    for code,(start,end) in signals:
+        if not any(other!=code and a<=start and end<=b and (a<start or end<b) for other,(a,b) in signals):
+            evidence.setdefault(code,[]).append((start,end))
     for match in FLAG.finditer(text):
         code=''.join(chr(ord(c)-0x1F1E6+65) for c in match[0])
-        if code in COUNTRIES and code != 'UK': evidence.setdefault(code,[]).append(match.span())
+        if code in V2_COUNTRIES: evidence.setdefault(code,[]).append(match.span())
     result={'region':None,'number':None,'number_source':'automatic','warnings':[],'suffix':''}
     if len(evidence)!=1:
         result['warnings']=['多个地区，保留原名' if evidence else '未识别地区，保留原名']

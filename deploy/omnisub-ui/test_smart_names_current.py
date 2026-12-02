@@ -58,3 +58,29 @@ class CurrentSmartNamesTest(unittest.TestCase):
         for row in renames:
             self.assertNotIn('v2',row['title'])
             self.assertEqual(center.resolve(row['id']+'@'+str(row['version']),'rename'),row['body'])
+
+    def test_all_249_country_names_flags_and_bracketed_codes(self):
+        from region_data import REGION_NAMES
+        self.assertEqual(len(REGION_NAMES),249)
+        self.assertEqual(set(smart.V2_COUNTRIES),set(REGION_NAMES))
+        for code,(zh,en) in REGION_NAMES.items():
+            flag=''.join(chr(0x1F1E6+ord(char)-65) for char in code)
+            for label in (zh,en,('['+('ISO:' if code in {'AI','TV','SS','WS','SD','AD'} else '')+code+']'),flag):
+                with self.subTest(code=code,label=label):
+                    row=run([label+' 03'])[0]
+                    self.assertEqual(row['region'],code)
+                    self.assertEqual(row['after'],smart.V2_COUNTRIES[code]+' 03')
+
+    def test_ambiguous_iso_requires_explicit_structure(self):
+        for before,expected in [('IN-03','印度 03'),('NO06','挪威 06'),('IT 04','意大利 04'),('IS_07','冰岛 07'),('MY-08','马来西亚 08'),('TYO-02','日本 02'),('OSA03','日本 03'),('SEL-09','韩国 09'),('NYC 10','美国 10'),('LON 11','英国 11'),('PAR12','法国 12')]:
+            self.assertEqual(run([before])[0]['after'],expected)
+        for before in ('AI','AI 01','TV01','SS 01','WS-03','AD','IN service','NO Netflix','my route','no route','is available','BY hand','TO home','ID list'):
+            self.assertEqual(run([before])[0]['after'],before)
+        self.assertEqual(run(['JP 01 AI TV SS WS CN2'])[0]['after'],'日本 01 CN2')
+        self.assertEqual(run(['[SS] JP-03'])[0]['after'],'日本 03')
+        self.assertEqual(run(['JP 04 [AI] [TV]'])[0]['after'],'日本 04')
+
+    def test_legacy_dictionary_remains_limited_and_frozen(self):
+        self.assertNotIn('KE',smart.COUNTRIES)
+        self.assertEqual(run(['Kenya 03'],dict(mode='smart',version='smart-v1'))[0]['after'],'Kenya 03')
+        self.assertEqual(run(['Kenya 03'])[0]['after'],'肯尼亚 03')
